@@ -154,6 +154,10 @@ static void rootAppear(SGModPage *page, SEL cmd, BOOL animated) {
 
 __attribute__((constructor))
 static void startCompanion(void) {
+    // This fork's builds: Clover on, with the built-in Prism behind the player and the lyrics, until changed in its
+    // settings. Registered, not written, so a stored choice wins and the settings page shows what is in effect.
+    [NSUserDefaults.standardUserDefaults registerDefaults:@{SGKeyShaderPort: @YES,
+        SGKeyShaderPortPlayer: @"builtin:prism", SGKeyShaderPortLyrics: @"builtin:prism"}];
     // Other injected dylibs may load before or after this one. Wait until their classes and
     // constructors are in place, but install before the first settings or player presentation.
     dispatch_async(dispatch_get_main_queue(), ^{

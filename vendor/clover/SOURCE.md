@@ -26,6 +26,8 @@ In `harness/shader-port/companion/`, to fit Vitrine:
   so a shader that draws the lyric lines got the default height of the sung line where the player sets its own.
 - `Player.m`: `layoutLandscape` reads the ivar `_lines` of `SGRLandscapeLyricsController`, YES while the lyrics are open.
   Upstream reads its opposite, `_bare`, which Vitrine had until its landscape player came.
+- `Host.m` (this fork's build branch only): `startCompanion` registers Clover as on, with the built-in Prism for the
+  player and the lyrics, as defaults. A choice stored in Clover's settings still wins.
 
 To import a whole shader pack from one ZIP. Upstream takes one shader at a time and reads fonts only from the IPA:
 
