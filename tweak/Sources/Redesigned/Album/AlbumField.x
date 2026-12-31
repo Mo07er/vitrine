@@ -156,9 +156,9 @@ static SGRArtworkField *fieldIn(UIView *page) {
     %orig;
     UIView *list = (UIView *)self;
     if (!SGRAlbumPageOf(list)) return;
-    if (list.backgroundColor && SGIsBaseSurface(list.backgroundColor.CGColor)) list.backgroundColor = UIColor.clearColor;
-    for (UIView *sub in list.subviews) {
-        if (sub.backgroundColor && SGIsBaseSurface(sub.backgroundColor.CGColor)) sub.backgroundColor = UIColor.clearColor;
+    // Its container too: a podcast's tab filled in late (DeferredTabContainerView, 9.1.90) is painted before it is on the page.
+    for (UIView *view in [@[list.superview, list] arrayByAddingObjectsFromArray:list.subviews]) {
+        if (view.backgroundColor && SGIsBaseSurface(view.backgroundColor.CGColor)) view.backgroundColor = UIColor.clearColor;
     }
 }
 %end
@@ -184,7 +184,7 @@ static void dressEpisodeNavChip(UIView *chip) {
     BOOL navigation = NO, episode = NO;
     for (UIView *v = chip.superview; v; v = v.superview) {
         if ([v.accessibilityIdentifier isEqualToString:@"Components.UI.NavigationChips"]) navigation = YES;
-        if ([NSStringFromClass(v.class) containsString:@"EpisodePage_ModernEpisodePageImpl"]) episode = YES;
+        if (SGClassNamed(v.class, @"EpisodePage_ModernEpisodePageImpl")) episode = YES;
         if ([v.accessibilityIdentifier isEqualToString:kPageIdentifier]) break;
     }
     if (!navigation || !episode || !SGRAlbumPageOf(chip)) return;
@@ -211,7 +211,7 @@ static char kCommentsCardGlass, kCommentsPreviewFieldGlass;
 // and the plain spacers above and below it. Clear those only inside the card;
 // do not clear avatars, reaction pills, moderation labels or the full chat.
 static void clearPreviewCommentRow(UIView *body) {
-    if (!body.window || ![NSStringFromClass(body.class) isEqualToString:@"_TtCOO27PodcastInteractivity_ECMKit10CommentRow2UI14CommentRowView"]) return;
+    if (!body.window || !SGClassIs(body.class, @"_TtCOO27PodcastInteractivity_ECMKit10CommentRow2UI14CommentRowView")) return;
     UIView *band = body.superview;
     if (![band.superview.accessibilityIdentifier isEqualToString:@"Components.UI.CommentRow"]) return;
     BOOL preview = NO;
@@ -257,7 +257,7 @@ static void dressCommentsStack(UIView *stack) {
 }
 
 static void dressEpisodeComments(UIView *cell) {
-    if (!SGBelowiOS26() || !SGUseLegacyGlass()) return;
+    if (!SGBelowiOS26() || !SGUseLegacyGlass() || !SGRAlbumMayBeEpisode(SGRAlbumPageOf(cell))) return;
     UIView *card = SGRFindByIdentifier(cell, @"comments-card", NULL);
     if (!card) return;
     UIView *stack = SGRFindByIdentifier(card, @"container-stack-view", NULL);
@@ -276,6 +276,7 @@ static void dressEpisodeComments(UIView *cell) {
     UIView *cell = (UIView *)self;
     if (isPageCell(cell)) {
         SGRClearCellPaint(cell);
+        SGRLiftGrays(cell);
         dressEpisodeComments(cell);
     }
     if (SGRAlbumPageOf(cell)) clearCards(cell);
@@ -289,17 +290,44 @@ static void dressEpisodeComments(UIView *cell) {
 // cover's color arrives after that pass, so the headers on screen are painted again when a field's changes.
 static NSString *const kFilterHeading = @"Components.UI.SortAndFilterHeading";
 static NSHashTable<UIView *> *sg_filterHeaders;
+static char kFilterListKey, kFilterFillKey;
 
 static void paintFilterHeader(UIView *header, BOOL animated) {
     UIView *heading = SGRFindByIdentifier(header, kFilterHeading, NULL);
     if (!heading) return;
     // Kept before the color check: a heading that already matches must still follow the field's next color.
     [sg_filterHeaders addObject:header];
+    // Nothing passes under it until the list has moved, and at the page's foot the field is darker than its own color.
+    UIScrollView *list = (UIScrollView *)header.superview;
+    BOOL over = NO;
+    if ([list isKindOfClass:UIScrollView.class]) {
+        over = list.contentOffset.y > 0.5;
+        __block BOOL was = over;
+        // Followed once for each list, whose header can be another by then.
+        SGRFollowOffset(list, &kFilterListKey, ^(UIScrollView *scroll) {
+            if (was == (scroll.contentOffset.y > 0.5)) return;
+            was = !was;
+            for (UIView *other in sg_filterHeaders.allObjects) {
+                if (other.superview == scroll) paintFilterHeader(other, NO);
+            }
+        });
+    }
+    // The color is an image view's, which the repaint hook leaves alone: on a black field it takes the heading's own away.
+    UIView *fill = objc_getAssociatedObject(heading, &kFilterFillKey);
+    if (!fill) {
+        fill = [[UIImageView alloc] initWithFrame:heading.bounds];
+        fill.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        [heading insertSubview:fill atIndex:0];
+        objc_setAssociatedObject(heading, &kFilterFillKey, fill, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    // Black counts as no visible color (SGIsVisibleColor), and 9.1.90 paints it before the page's hook knows the view.
+    if (CGColorGetAlpha(heading.layer.backgroundColor) > 0) heading.backgroundColor = UIColor.clearColor;
+    if (fill.hidden == over) fill.hidden = !over;
     UIColor *color = SGRAlbumFieldColor(header);
-    if ([heading.backgroundColor isEqual:color]) return;
+    if ([fill.backgroundColor isEqual:color]) return;
     // With the field, which fades to its new color over the same time.
-    if (animated) [UIView animateWithDuration:SGRCrossfade animations:^{ heading.backgroundColor = color; }];
-    else heading.backgroundColor = color;
+    if (animated) [UIView animateWithDuration:SGRCrossfade animations:^{ fill.backgroundColor = color; }];
+    else fill.backgroundColor = color;
 }
 
 %hook _TtC12Element_List21SupplementaryItemView

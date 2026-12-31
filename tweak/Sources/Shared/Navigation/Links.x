@@ -36,6 +36,14 @@ BOOL SGOpenSpotifyURI(NSURL *uri) {
     return YES;
 }
 
+// A link as the log may show it: its kind (spotify:playlist), or a web link's host. The query can hold the key of a
+// playlist invitation, the rest a Jam's key, a user's name or what was searched for.
+static NSString *logged(NSURL *link) {
+    if ([link.scheme.lowercaseString hasPrefix:@"http"]) return link.host;
+    NSArray<NSString *> *parts = [link.absoluteString componentsSeparatedByCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@":/?#"]];
+    return [[parts subarrayWithRange:NSMakeRange(0, MIN(parts.count, 2))] componentsJoinedByString:@":"];
+}
+
 #pragma mark - asking before opening
 
 // The chain a spotify: link takes in 9.1.78, read off the binary: -[SPTLinkDispatcherImplementation
@@ -86,14 +94,14 @@ SGLinkRoute SGSpotifyURIRoute(NSURL *uri, NSString **via) {
             NSURL *remapped = sg_send1(linkHandler, @"remapURI:", clean);
             if ([remapped isKindOfClass:NSURL.class] && ![remapped isEqual:clean]) {
                 taker = takerFor(handlers, remapped, &asked);
-                if (taker) taker = [NSString stringWithFormat:@"remap %@ %@", remapped.absoluteString, taker];
+                if (taker) taker = [@"remap " stringByAppendingString:taker];
             }
         }
         if (!asked) return SGLinkRouteUnknown;
         if (via) *via = taker;
         return taker ? SGLinkRouteOpens : SGLinkRouteNone;
     } @catch (NSException *e) {
-        SGLog(@"links: asking about %@ threw %@", uri, e.reason);
+        SGLog(@"links: asking about %@ threw %@", logged(uri), e.name);
         return SGLinkRouteUnknown;
     }
 }
@@ -150,13 +158,14 @@ static NSURL *spotifyURIForPieces(NSArray<NSString *> *raw, NSString *percentEnc
 
 // Sideloaded builds have no associated-domains entitlement for open.spotify.com, so Safari
 // extensions open the app via spotify:// with the web link or path inside (spotify://eevee/…,
-// spotify://open.spotify.com/…, spotify://intl-xx/…). Unwrap those and open.spotify.com share
+// spotify://open.spotify.com/…, spotify://intl-xx/…), and the mod's own (extension/SafariLinks) via
+// vitrine://open.spotify.com/…. Unwrap those and open.spotify.com share
 // links into spotify: URIs, and hand wrapped short links back as https://.
 static NSURL *rewrittenURI(NSString *raw) {
     if (!raw.length) return nil;
     raw = unwrapEncodedWrapper(raw);
     NSString *rest = raw;
-    if (stripPrefix(&rest, @"spotify://")) {
+    if (stripPrefix(&rest, @"spotify://") || stripPrefix(&rest, @"vitrine://")) {
         stripPrefix(&rest, @"eevee/");
         rest = unwrapEncodedWrapper(rest);
         BOOL hadHTTP = stripPrefix(&rest, @"https://") || stripPrefix(&rest, @"http://");
@@ -198,13 +207,23 @@ NSURL *SGSpotifyURIFromText(NSString *text) {
 - (BOOL)sptparse_isSpotifyURI;
 @end
 
+static BOOL mayRewriteURL(NSURL *url) {
+    NSString *scheme = url.scheme;
+    if (!scheme.length) return YES;
+    if ([scheme caseInsensitiveCompare:@"http"] == NSOrderedSame || [scheme caseInsensitiveCompare:@"https"] == NSOrderedSame) {
+        return [url.host caseInsensitiveCompare:@"open.spotify.com"] == NSOrderedSame;
+    }
+    return [scheme caseInsensitiveCompare:@"spotify"] == NSOrderedSame;
+}
+
 %hook NSURL
 - (NSURL *)spt_normalizedSpotifyURI {
     NSURL *orig = %orig();
     if ([orig isKindOfClass:NSURL.class]) return orig;
+    if (!mayRewriteURL(self)) return nil;
     NSURL *rewritten = rewrittenURI(self.absoluteString);
     if (rewritten) {
-        SGLog(@"links: spt_normalizedSpotifyURI rewriting %@ -> %@", self, rewritten);
+        SGLog(@"links: spt_normalizedSpotifyURI rewriting to %@", logged(rewritten));
         return rewritten;
     }
     if ([self.scheme.lowercaseString isEqualToString:@"spotify"]) return self;
@@ -214,9 +233,10 @@ NSURL *SGSpotifyURIFromText(NSString *text) {
 - (NSURL *)spt_normalizedURI {
     NSURL *orig = %orig();
     if ([orig isKindOfClass:NSURL.class]) return orig;
+    if (!mayRewriteURL(self)) return nil;
     NSURL *rewritten = rewrittenURI(self.absoluteString);
     if (rewritten) {
-        SGLog(@"links: spt_normalizedURI rewriting %@ -> %@", self, rewritten);
+        SGLog(@"links: spt_normalizedURI rewriting to %@", logged(rewritten));
         return rewritten;
     }
     if ([self.scheme.lowercaseString isEqualToString:@"spotify"]) return self;
@@ -226,6 +246,7 @@ NSURL *SGSpotifyURIFromText(NSString *text) {
 - (BOOL)sptparse_isSpotifyURI {
     BOOL orig = %orig();
     if (orig) return YES;
+    if (!mayRewriteURL(self)) return NO;
     if ([self.scheme.lowercaseString isEqualToString:@"spotify"]) return YES;
     return rewrittenURI(self.absoluteString) != nil;
 }
@@ -246,7 +267,7 @@ NSURL *SGSpotifyURIFromText(NSString *text) {
 %hook _TtC24MusicApp_ContainerWiring18SpotifyAppDelegate
 - (BOOL)application:(id)application openURL:(NSURL *)url options:(id)options {
     NSURL *rewritten = rewrittenURI(url.absoluteString);
-    if (rewritten) SGLog(@"links: app openURL rewriting %@ -> %@", url, rewritten);
+    if (rewritten) SGLog(@"links: app openURL rewriting to %@", logged(rewritten));
     return %orig(application, rewritten ?: url, options);
 }
 %end
@@ -254,10 +275,10 @@ NSURL *SGSpotifyURIFromText(NSString *text) {
 %hook SPTURISchemeDispatcher
 - (BOOL)handleURI:(NSURL *)uri context:(id)context {
     NSURL *rewritten = rewrittenURI(uri.absoluteString);
-    if (rewritten) SGLog(@"links: scheme dispatcher rewriting %@ -> %@", uri, rewritten);
+    if (rewritten) SGLog(@"links: scheme dispatcher rewriting to %@", logged(rewritten));
     BOOL res = %orig(rewritten ?: uri, context);
     if (!res && rewritten) {
-        SGLog(@"links: scheme dispatcher returned NO for %@, dispatching directly", rewritten);
+        SGLog(@"links: scheme dispatcher returned NO for %@, dispatching directly", logged(rewritten));
         return SGOpenSpotifyURI(rewritten);
     }
     return res;
@@ -267,10 +288,10 @@ NSURL *SGSpotifyURIFromText(NSString *text) {
 %hook SPTSpotifyLinkHandler
 - (long long)handleSpotifyURL:(NSURL *)url context:(id)context {
     NSURL *rewritten = rewrittenURI(url.absoluteString);
-    if (rewritten) SGLog(@"links: spotify link handler rewriting %@ -> %@", url, rewritten);
+    if (rewritten) SGLog(@"links: spotify link handler rewriting to %@", logged(rewritten));
     long long res = %orig(rewritten ?: url, context);
     if (res == 0 && rewritten) {
-        SGLog(@"links: spotify link handler returned 0 for %@, dispatching directly", rewritten);
+        SGLog(@"links: spotify link handler returned 0 for %@, dispatching directly", logged(rewritten));
         if (SGOpenSpotifyURI(rewritten)) return 3;
     }
     return res;
@@ -281,7 +302,7 @@ NSURL *SGSpotifyURIFromText(NSString *text) {
 - (NSURL *)URL {
     NSURL *url = %orig;
     NSURL *rewritten = rewrittenURI(url.absoluteString);
-    if (rewritten) SGLog(@"links: UIOpenURLContext rewriting %@ -> %@", url, rewritten);
+    if (rewritten) SGLog(@"links: UIOpenURLContext rewriting to %@", logged(rewritten));
     return rewritten ?: url;
 }
 %end
@@ -295,14 +316,14 @@ NSURL *SGSpotifyURIFromText(NSString *text) {
 - (void)navigateToURI:(NSURL *)uri options:(long long)options reason:(id)reason completionHandler:(id)completionHandler resultHandler:(id)resultHandler {
     sg_linkDispatcher = (SPTLinkDispatcherImplementation *)self;
     NSURL *rewritten = rewrittenURI(uri.absoluteString);
-    if (rewritten) SGLog(@"links: navigateToURI rewriting %@ -> %@", uri, rewritten);
+    if (rewritten) SGLog(@"links: navigateToURI rewriting to %@", logged(rewritten));
     %orig(rewritten ?: uri, options, reason, completionHandler, resultHandler);
 }
 
 - (BOOL)navigateToInternalURI:(NSURL *)uri options:(long long)options reason:(id)reason resultHandler:(id)resultHandler {
     sg_linkDispatcher = (SPTLinkDispatcherImplementation *)self;
     NSURL *rewritten = rewrittenURI(uri.absoluteString);
-    if (rewritten) SGLog(@"links: navigateToInternalURI rewriting %@ -> %@", uri, rewritten);
+    if (rewritten) SGLog(@"links: navigateToInternalURI rewriting to %@", logged(rewritten));
     return %orig(rewritten ?: uri, options, reason, resultHandler);
 }
 
@@ -310,7 +331,7 @@ NSURL *SGSpotifyURIFromText(NSString *text) {
     sg_linkDispatcher = (SPTLinkDispatcherImplementation *)self;
     NSURL *rewritten = rewrittenURI(uri.absoluteString);
     if (rewritten && SGOpenSpotifyURI(rewritten)) {
-        SGLog(@"links: intercepted invalid spotify link alert for %@, opened %@", uri, rewritten);
+        SGLog(@"links: intercepted invalid spotify link alert, opened %@", logged(rewritten));
         return;
     }
     %orig;
@@ -320,7 +341,7 @@ NSURL *SGSpotifyURIFromText(NSString *text) {
     sg_linkDispatcher = (SPTLinkDispatcherImplementation *)self;
     NSURL *rewritten = rewrittenURI(uri.absoluteString);
     if (rewritten && SGOpenSpotifyURI(rewritten)) {
-        SGLog(@"links: intercepted invalid link alert for %@, opened %@", uri, rewritten);
+        SGLog(@"links: intercepted invalid link alert, opened %@", logged(rewritten));
         return;
     }
     %orig;

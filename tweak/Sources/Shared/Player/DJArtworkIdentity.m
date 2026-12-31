@@ -1,4 +1,5 @@
 #import "DJArtworkIdentity.h"
+#import "Core/SGViewTree.h"
 #import <objc/runtime.h>
 #import <QuartzCore/QuartzCore.h>
 
@@ -67,10 +68,10 @@ static BOOL isDedicatedDJComponent(UIView *card) {
     // Unlike a title, Spotify's dedicated DJ Home component is not an
     // arbitrary playlist and cannot be impersonated by naming a playlist DJ.
     for (UIView *v = card, *stop = card.superview.superview.superview.superview; v && v != stop; v = v.superview) {
-        NSString *name = NSStringFromClass(v.class);
-        if ([name containsString:@"DJMDCView"] ||
-            [name containsString:@"DJMDCElement"] ||
-            [name containsString:@"Discovery_DJElementKit"]) return YES;
+        Class cls = v.class;
+        if (SGClassNamed(cls, @"DJMDCView") ||
+            SGClassNamed(cls, @"DJMDCElement") ||
+            SGClassNamed(cls, @"Discovery_DJElementKit")) return YES;
         // These hooks are used from an image under a known card: do not walk
         // outside the card into neighbouring, unrelated Home elements.
         if ([v isKindOfClass:UIWindow.class]) break;
@@ -125,86 +126,6 @@ UIView *SGDJArtworkEnclosingCard(UIView *holder) {
     cache.card = card;
     cache.checkedAt = now;
     return card;
-}
-
-// The fallback is limited to cards published by Spotify; a DJ title and an
-// absent raster are never sufficient evidence for a user-created playlist.
-@interface SGDJArtworkPlaceholderState : NSObject
-@property (nonatomic, weak) UIView *card;
-@property (nonatomic) CFAbsoluteTime firstMissing;
-@property (nonatomic) BOOL resolvedNativeArtwork;
-@end
-@implementation SGDJArtworkPlaceholderState
-@end
-static char kMissingArtStateKey;
-
-static BOOL sgIsVitrineOverlay(UIView *view) {
-    NSString *identifier = view.accessibilityIdentifier;
-    return [identifier hasPrefix:@"SG.DJArtwork"] ||
-           [identifier hasPrefix:@"SGR.DJArtwork"];
-}
-
-static BOOL sgIsPlaceholder(UIView *view) {
-    return [NSStringFromClass(view.class) containsString:@"Placeholder"];
-}
-
-// The Spotify cover may be backed by UIImageView.image *or* by a layer with
-// contents (Encore and SwiftUI do not always expose a UIImageView to callers).
-// Never count our own overlay or Spotify's placeholder as native artwork.
-static BOOL sgNativeRasterLayer(CALayer *layer, NSUInteger depth) {
-    if (!layer || depth > 8) return NO;
-    id delegate = layer.delegate;
-    if ([delegate isKindOfClass:UIView.class]) {
-        UIView *view = (UIView *)delegate;
-        if (sgIsVitrineOverlay(view) || sgIsPlaceholder(view)) return NO;
-    }
-    if (layer.contents) return YES;
-    for (CALayer *child in layer.sublayers)
-        if (sgNativeRasterLayer(child, depth + 1)) return YES;
-    return NO;
-}
-static BOOL sgNativeUIImage(UIView *view, NSUInteger depth) {
-    if (!view || depth > 8 || sgIsVitrineOverlay(view) || sgIsPlaceholder(view)) return NO;
-    if ([view isKindOfClass:UIImageView.class] && ((UIImageView *)view).image &&
-        !view.hidden && view.alpha > 0.01) return YES;
-    for (UIView *child in view.subviews)
-        if (sgNativeUIImage(child, depth + 1)) return YES;
-    return NO;
-}
-
-// The publisher (final accessibility field) is required for a generic Home or
-// Recents playlist card. Native artwork remains authoritative for fallbacks;
-// a user-created playlist titled DJ is rejected even if it has no bitmap.
-BOOL SGDJArtworkNeedsPlaceholder(UIView *card, UIView *holder, BOOL *retry) {
-    if (retry) *retry = NO;
-    if (!holder) return NO;
-    // Fail closed for an unknown publisher. A custom playlist called "DJ" must
-    // never qualify solely because its own artwork is missing or delayed.
-    BOOL candidate = sgDJCardPublisher(card) == SGDJArtworkPublisherSpotify;
-    SGDJArtworkPlaceholderState *state = objc_getAssociatedObject(holder, &kMissingArtStateKey);
-    if (!candidate) {
-        if (state) objc_setAssociatedObject(holder, &kMissingArtStateKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        return NO;
-    }
-    if (!state || state.card != card) {
-        state = [SGDJArtworkPlaceholderState new];
-        state.card = card;
-        objc_setAssociatedObject(holder, &kMissingArtStateKey, state, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    }
-    if (state.resolvedNativeArtwork) return NO;
-    if (sgNativeUIImage(holder, 0) || sgNativeRasterLayer(holder.layer, 0)) {
-        // Native art is authoritative even if a stale PlaceholderView remains.
-        // The caller removes any previously attached Vitrine overlay.
-        state.resolvedNativeArtwork = YES;
-        state.firstMissing = 0;
-        return NO;
-    }
-    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-    if (state.firstMissing <= 0) {
-        state.firstMissing = now;
-        if (retry) *retry = YES;
-    }
-    return now - state.firstMissing >= 0.8;
 }
 
 // Frame-scoped identity results avoid traversing the same DJ card's accessibility

@@ -6,7 +6,8 @@
 // tint, the Jam avatars) and are only moved, by a translation of the arranged view that holds each: a
 // transform survives the stack view laying them out again, and moving the holder keeps its touches
 // inside its own bounds. The device name goes transparent, since the glyph alone sits in the middle, and
-// Connect's holder takes touches only in a square over the glyph (SGRPlayerCoverConnect).
+// Connect's holder takes touches only in a square over the glyph (SGRPlayerCoverConnect). The queue's control is
+// 32pt high, so it takes them in a square of the same size as well (coverQueue).
 // Both draw the Music app's glyphs, AirPlay audio and a bulleted list (issue #109): a stand-in inside each of
 // Spotify's glyph views, so it is hidden, faded and pulsed with Spotify's own, while Spotify's drawing goes
 // clear at its source. Connect's glyph is an image Spotify draws the color into: each new one is read once for
@@ -39,15 +40,15 @@
 #import "Redesigned/Kit/SGRKit.h"
 #import "Headers/SPTEncoreIconView.h"
 #import "Player.h"
+#import "Redesigned/Theme/PlayerSkin.h"
 #import "Shared/Navigation/TabIcons.h"
 #import "Shared/Navigation/Links.h"
+#import "Shared/Navigation/TabItems.h"
 #import "Shared/Player/PlayerState.h"
 #import <AVFoundation/AVFoundation.h>
 #import <objc/message.h>
 
 static const CGFloat kLyricsGlyphSize = 20;
-// Only Spotify Encore quote glyphs need a smaller visual footprint. The
-// original Apple SF Symbol (and all other Encore glyphs) stays untouched.
 static const CGFloat kSpotifyQuoteVisualScale = 0.875;
 // Filled and at full strength while the lyrics are up, the way the Music app marks the control that is on.
 static NSString *const kLyricsSymbol = @"quote.bubble", *const kLyricsSymbolOpen = @"quote.bubble.fill";
@@ -63,8 +64,6 @@ static const CGFloat kRowAboveSafeArea = 20, kRowMinBottom = 34;
 // The controls follow a share of the row's move when nothing stands between them, so the gaps above
 // and below them even out instead of all the room opening under them.
 static const CGFloat kControlsShare = 0.3;
-// The volume row's sides, the player's own margin.
-static const CGFloat kVolumeMargin = 24;
 // And the controls go up this much over it, so the gaps above and below the volume row match.
 static const CGFloat kVolumeLift = 10;
 
@@ -163,14 +162,32 @@ static NSString *playingEpisode(void) {
     return [uri hasPrefix:prefix] && uri.length > prefix.length ? [uri substringFromIndex:prefix.length] : nil;
 }
 
+BOOL SGRPlayerOpenTranscript(void) {
+    NSString *episode = playingEpisode();
+    return episode && SGOpenSpotifyURI([NSURL URLWithString:[@"spotify:readalong:" stringByAppendingString:episode]]);
+}
+
+static void lyricsTapped(void) {
+    if (SGRPlayerLyricsOpen() || !SGRPlayerOpenTranscript()) SGRPlayerToggleLyrics();
+}
+
+static void followQueue(BOOL animated);
+
 void SGRPlayerLyricsChanged(void) {
     SGRPlayerMotionLyricsChanged();
     SGRPlayerVisualiserUpdate();
-    SGRGlyphButton *glyph = sg_lyricsGlyph;
+    SGRPlayerSkinUpdate();
+    SGRPlayerLyricLineUpdate();
+    SGRPlayerLandscapeLyricsChanged();
+    SGRPlayerLyricsButtonFollow(sg_lyricsGlyph);
+    followQueue(YES);
+}
+
+void SGRPlayerLyricsButtonFollow(SGRGlyphButton *glyph) {
     if (!glyph) return;
     BOOL episode = playingEpisode() != nil;
-    glyph.accessibilityLabel = glyph.largeContentTitle = episode ? @"Transcript" : @"Lyrics";
-    BOOL enabled = SGRPlayerLyricsAvailable() || SGRPlayerLyricsOpen() || episode, open = SGRPlayerLyricsOpen();
+    glyph.accessibilityLabel = glyph.largeContentTitle = SGL(episode ? @"Transcript" : @"Lyrics");
+    BOOL enabled = SGRPlayerLyricsAvailable() || SGRPlayerLyricsComing() || SGRPlayerLyricsOpen() || episode, open = SGRPlayerLyricsOpen();
     BOOL wasOpen = [glyph.glyph.symbol isEqualToString:kLyricsSymbolOpen];
     if (glyph.enabled == enabled && wasOpen == open) return;
     // Lyrics turn up once the player has fetched them, well after the footer laid out: a fade, not a pop.
@@ -179,9 +196,9 @@ void SGRPlayerLyricsChanged(void) {
     [glyph.glyph setSymbol:open ? kLyricsSymbolOpen : kLyricsSymbol animated:animated];
     void (^mark)(void) = ^{
         glyph.enabled = enabled;
+        // After -setEnabled:, which writes the traits afresh: VoiceOver hears the open lyrics as the filled glyph shows them.
+        glyph.accessibilityTraits = (glyph.accessibilityTraits & ~UIAccessibilityTraitSelected) | (open ? UIAccessibilityTraitSelected : 0);
         glyph.glyph.tintColor = open ? SGRPrimary() : SGRSecondary();
-        // The Spotify symbols are opt-in. With the preference off, keep the
-        // original Apple quote.bubble / quote.bubble.fill glyph visible.
         if (SGRPlayerSpotifyIcons())
             SGRPlayerEncoreGlyphIn(glyph, open ? @"quoteActive" : @"quote");
     };
@@ -189,23 +206,21 @@ void SGRPlayerLyricsChanged(void) {
     else mark();
 }
 
+SGRGlyphButton *SGRPlayerMakeLyricsButton(void) {
+    SGRGlyphButton *glyph = [SGRGlyphButton buttonWithSymbol:kLyricsSymbol pointSize:kLyricsGlyphSize title:SGL(@"Lyrics")];
+    glyph.glyph.tintColor = SGRSecondary();
+    glyph.onTap = ^{ lyricsTapped(); };
+    SGRPlayerLyricsMenuWatch(glyph);
+    return glyph;
+}
+
 SGRGlyphButton *SGRPlayerLyricsGlyphIn(UIView *host) {
     SGRGlyphButton *glyph = objc_getAssociatedObject(host, &kLyricsGlyphKey);
     if (!glyph) {
-        glyph = [SGRGlyphButton buttonWithSymbol:kLyricsSymbol pointSize:kLyricsGlyphSize title:@"Lyrics"];
-        glyph.glyph.tintColor = SGRSecondary();
-        glyph.onTap = ^{
-            NSString *episode = playingEpisode();
-            if (episode && !SGRPlayerLyricsOpen())
-                SGOpenSpotifyURI([NSURL URLWithString:[@"spotify:readalong:" stringByAppendingString:episode]]);
-            else SGRPlayerToggleLyrics();
-        };
-        SGRPlayerLyricsMenuWatch(glyph);
+        glyph = SGRPlayerMakeLyricsButton();
         objc_setAssociatedObject(host, &kLyricsGlyphKey, glyph, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
     if (glyph.superview != host) [host addSubview:glyph];
-    // Match the same preference as the device and queue buttons. The default
-    // remains the original Apple Lyrics symbol, including its open state.
     if (SGRPlayerSpotifyIcons()) {
         SGRPlayerEncoreGlyphIn(glyph, SGRPlayerLyricsOpen() ? @"quoteActive" : @"quote");
     } else {
@@ -220,6 +235,8 @@ SGRGlyphButton *SGRPlayerLyricsGlyphIn(UIView *host) {
     sg_lyricsGlyph = glyph;
     return glyph;
 }
+
+SGRGlyphButton *SGRPlayerLyricsGlyph(void) { return sg_lyricsGlyph; }
 
 #pragma mark - the Music app's glyphs
 
@@ -277,6 +294,7 @@ static __weak id sg_connectAggregator;
 static NSString *sg_appleRouteSymbol;
 static NSUInteger sg_appleRouteRequest;
 static NSString *sg_routeUID;   // the first output's, to tell another device from the same one with a new category
+static NSString *sg_routePortName;
 
 // A symbol by name, drawn in `config`. A public one loads as it always did here; any other (the system loads a route's glyph
 // with _systemImageNamed:, so some are private) goes through the tabs' lookup, with `config` on top, since the Kit's own
@@ -361,7 +379,9 @@ static NSString *routeSymbolForPort(NSString *type) {
 }
 
 static void refreshRouteSymbol(void) {
-    NSString *pt = AVAudioSession.sharedInstance.currentRoute.outputs.firstObject.portType;
+    AVAudioSessionPortDescription *port = AVAudioSession.sharedInstance.currentRoute.outputs.firstObject;
+    NSString *pt = port.portType;
+    sg_routePortName = [port.portName copy];
     sg_routeIsLocalAccessory = pt && ![pt isEqualToString:AVAudioSessionPortBuiltInSpeaker] && ![pt isEqualToString:AVAudioSessionPortBuiltInReceiver];
     // The system's own name for the glyph outranks the port's; the phone's own speaker keeps AirPlay's glyph.
     sg_routeSymbol = sg_appleRouteSymbol.length && sg_routeIsLocalAccessory ? sg_appleRouteSymbol : routeSymbolForPort(pt);
@@ -372,6 +392,8 @@ static BOOL isRemoteConnectTarget(void) {
     id aggregator = sg_connectAggregator;
     return [aggregator respondsToSelector:@selector(isPlayingRemotely)] && ((BOOL (*)(id, SEL))objc_msgSend)(aggregator, @selector(isPlayingRemotely));
 }
+
+BOOL SGRPlayerPlaysElsewhere(void) { return isRemoteConnectTarget(); }
 
 // What Connect's glyph shows: the device Spotify plays on while it is lit and elsewhere, else what the audio plays through.
 static NSString *connectTargetSymbol(BOOL lit) {
@@ -415,12 +437,15 @@ static void applyConnectSymbol(UIImageView *drawn, SGRGlyphView *glyph, BOOL lit
     }
 }
 
+NSNotificationName const SGRPlayerRouteDidChangeNotification = @"SGRPlayerRouteDidChange";
+
 static void reapplyRouteSymbols(BOOL animated) {
     for (UIImageView *drawn in sg_connectViews.allObjects) {
         SGRGlyphView *glyph = objc_getAssociatedObject(drawn, &kStandInKey);
         BOOL lit = [objc_getAssociatedObject(drawn, &kConnectLitKey) boolValue];
         applyConnectSymbol(drawn, glyph, lit, objc_getAssociatedObject(drawn, &kConnectInkKey), animated, NO);
     }
+    [NSNotificationCenter.defaultCenter postNotificationName:SGRPlayerRouteDidChangeNotification object:nil];
 }
 
 void SGRPlayerRefreshConnect(void) {
@@ -494,7 +519,9 @@ static void ensureRouteObserver(void) {
 }
 
 // Spotify's new Connect glyph: its color kept on the view so SGRKeyPlayerLitDevice can toggle at once and
-// connectTargetSymbol picks a remote device glyph, and a clear image of the same size in its place so nothing moves.
+// connectTargetSymbol picks a remote device glyph, and a clear image of the same size and alignment insets in its place so
+// nothing moves. A button sets its own image back on each layout pass, and with other insets the swap asks for one more
+// pass every time, without end (issue #658).
 static BOOL takeConnectImage(UIImageView *drawn) {
     UIImage *image = drawn.image;
     UIImage *clear = objc_getAssociatedObject(drawn, &kClearKey);
@@ -505,13 +532,16 @@ static BOOL takeConnectImage(UIImageView *drawn) {
     objc_setAssociatedObject(drawn, &kConnectLitKey, @(lit), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     objc_setAssociatedObject(drawn, &kConnectInkKey, ink, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     applyConnectSymbol(drawn, glyph, lit, ink, NO, YES);
-    if (!clear || !CGSizeEqualToSize(clear.size, image.size) || clear.scale != image.scale) {
+    if (!clear || !CGSizeEqualToSize(clear.size, image.size) || clear.scale != image.scale
+        || !UIEdgeInsetsEqualToEdgeInsets(clear.alignmentRectInsets, image.alignmentRectInsets)) {
         UIGraphicsImageRendererFormat *format = [UIGraphicsImageRendererFormat preferredFormat];
         format.scale = image.scale;
         clear = [[[UIGraphicsImageRenderer alloc] initWithSize:image.size format:format] imageWithActions:^(UIGraphicsImageRendererContext *context) {}];
+        clear = [clear imageWithAlignmentRectInsets:image.alignmentRectInsets];
         objc_setAssociatedObject(drawn, &kClearKey, clear, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
     drawn.image = clear;
+    [NSNotificationCenter.defaultCenter postNotificationName:SGRPlayerRouteDidChangeNotification object:nil];
     return YES;
 }
 
@@ -532,7 +562,7 @@ static void standInForConnect(UIImageView *drawn, NSString *connectName) {
     if (!glyph) return;
     if (![sg_connectViews containsObject:drawn]) [sg_connectViews addObject:drawn];
     BOOL handled = takeConnectImage(drawn);
-    if (!made) SGRObserveImage(drawn, ^(UIImageView *view) { takeConnectImage(view); });
+    if (!made) SGRObserveImage(drawn, NULL, ^(UIImageView *view) { takeConnectImage(view); });
     if (!handled && (!made || nameChanged)) {
         BOOL lit = [objc_getAssociatedObject(drawn, &kConnectLitKey) boolValue];
         UIColor *ink = objc_getAssociatedObject(drawn, &kConnectInkKey);
@@ -584,25 +614,10 @@ static void standInForQueue(SPTEncoreIconView *icon) {
 #pragma mark - the row
 
 static UIView *connectGlyphIn(UIView *holder) {
-    __block UIView *glyph = nil;
-    SGForEachView(holder, ^(UIView *view) {
-        if (!glyph && [view isKindOfClass:UIImageView.class] && ![view isKindOfClass:SGRGlyphView.class]
-            && view.bounds.size.width > 0 && view.bounds.size.width <= kGlyphMaxWidth) glyph = view;
+    return SGFirstView(holder, ^BOOL(UIView *view) {
+        return [view isKindOfClass:UIImageView.class] && ![view isKindOfClass:SGRGlyphView.class] &&
+               view.bounds.size.width > 0 && view.bounds.size.width <= kGlyphMaxWidth;
     });
-    return glyph;
-}
-
-// Compact now-playing bar only, on iOS 18 Legacy Glass: draw Apple's AirPlay
-// glyph when "Spotify's icons" is OFF, just like the full player. Preserve
-// Spotify's original Connect graphic when the preference is ON. The original
-// button, action, device status and accessibility remain untouched.
-void SGRPlayerAppleMiniConnectIn(UIView *bar) {
-    if (!bar || !SGBelowiOS26() || !SGUseLegacyGlass() || SGRPlayerSpotifyIcons()) return;
-    static char kMiniConnectKey;
-    UIView *connect = SGRFindByIdentifier(bar, @"Components.ConnectButtonOutputSwitcher", &kMiniConnectKey);
-    if (!connect) return;
-    UIImageView *image = (UIImageView *)connectGlyphIn(connect);
-    if ([image isKindOfClass:UIImageView.class]) standInForConnect(image, nil);
 }
 
 // Connect is Spotify's control as wide as the device's name, with the glyph near its leading edge. With the
@@ -610,43 +625,130 @@ void SGRPlayerAppleMiniConnectIn(UIView *bar) {
 // hardly before it. So the row's view that holds it takes touches only in a square over the glyph, the size
 // of the row's other two; Spotify's own views inside still handle them. The square is kept on that view, and
 // its class answers from it, as it does for every other view of the class.
-static char kConnectHitKey;
-static NSMutableDictionary<NSString *, NSValue *> *sg_origPointInside;   // class name -> original IMP
+static char kConnectHitKey, kQueueHitKey, kHitHookKey;
 
-static BOOL connectPointInside(UIView *self, SEL _cmd, CGPoint point, UIEvent *event) {
-    NSValue *square = objc_getAssociatedObject(self, &kConnectHitKey);
-    if (square) return CGRectContainsPoint(square.CGRectValue, point);
-    // The nearest hooked class up the chain holds the original this view would have run.
-    for (Class cls = self.class; cls; cls = class_getSuperclass(cls)) {
-        NSValue *orig = sg_origPointInside[NSStringFromClass(cls)];
-        // A subclass hooked after its parent got the parent's hook as its original; that one is skipped.
-        if (orig && orig.pointerValue != (void *)connectPointInside)
-            return ((BOOL (*)(UIView *, SEL, CGPoint, UIEvent *))orig.pointerValue)(self, _cmd, point, event);
+static void takeTouchesIn(UIView *view, const void *key, CGRect square) {
+    // The ordinary footer and the DJ's can hand over views of different classes; each class is hooked once, with an
+    // original of its own, so a class and its superclass can both be hooked.
+    Class cls = view.class;
+    if (!objc_getAssociatedObject(cls, &kHitHookKey)) {
+        __block IMP orig = NULL;
+        IMP hook = imp_implementationWithBlock(^BOOL(UIView *hit, CGPoint point, UIEvent *event) {
+            NSValue *only = objc_getAssociatedObject(hit, &kConnectHitKey);
+            if (only) return CGRectContainsPoint(only.CGRectValue, point);
+            NSValue *also = objc_getAssociatedObject(hit, &kQueueHitKey);
+            if (also && CGRectContainsPoint(also.CGRectValue, point)) return YES;
+            return ((BOOL (*)(UIView *, SEL, CGPoint, UIEvent *))orig)(hit, @selector(pointInside:withEvent:), point, event);
+        });
+        MSHookMessageEx(cls, @selector(pointInside:withEvent:), hook, &orig);
+        objc_setAssociatedObject(cls, &kHitHookKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
-    return NO;
+    objc_setAssociatedObject(view, key, [NSValue valueWithCGRect:square], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
+static CGRect touchSquare(UIView *glyph, UIView *view) {
+    CGRect drawn = [glyph convertRect:glyph.bounds toView:view];
+    return CGRectMake(CGRectGetMidX(drawn) - 22, CGRectGetMidY(drawn) - 22, 44, 44);
 }
 
 void SGRPlayerCoverConnect(UIView *arranged, UIView *glyph) {
-    if (!arranged || !glyph) return;
-    // The ordinary footer and the DJ's can hand over views of different classes; each class is hooked once.
-    if (!sg_origPointInside) sg_origPointInside = [NSMutableDictionary new];
-    NSString *name = NSStringFromClass(arranged.class);
-    if (!sg_origPointInside[name]) {
-        IMP orig = NULL;
-        MSHookMessageEx(arranged.class, @selector(pointInside:withEvent:), (IMP)connectPointInside, &orig);
-        sg_origPointInside[name] = [NSValue valueWithPointer:(void *)orig];
+    if (arranged && glyph) takeTouchesIn(arranged, &kConnectHitKey, touchSquare(glyph, arranged));
+}
+
+// Spotify's queue control is only 32pt high, and the row's view that holds it can be as low: a touch just over or under
+// the glyph went to nothing. Both take the square over the glyph too, on top of what they took.
+static void coverQueue(UIView *queue, UIView *glyph, UIView *arranged) {
+    if (!arranged) return;
+    for (UIView *view = queue; view; view = view == arranged ? nil : view.superview)
+        takeTouchesIn(view, &kQueueHitKey, touchSquare(glyph, view));
+}
+
+// Over Spotify's queue button, for the queue in the player (PlayerQueue.h). No control, so that SGRActivate and the
+// landscape player still find Spotify's own, which opens Spotify's page.
+@interface SGRQueueFront : UIView
+@property (nonatomic, weak) UIView *queue;
+@property (nonatomic, readonly) UIView *disc;   // behind the glyph while the queue is open
+@end
+@implementation SGRQueueFront
+- (instancetype)initWithFrame:(CGRect)frame {
+    if (!(self = [super initWithFrame:frame])) return nil;
+    _disc = [UIView new];
+    _disc.backgroundColor = [UIColor colorWithWhite:1 alpha:SGRIncreaseContrast() ? 1 : 0.62];
+    _disc.userInteractionEnabled = NO;
+    _disc.alpha = 0;
+    [self addGestureRecognizer:[[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(sgr_tapped)]];
+    return self;
+}
+- (void)sgr_tapped {
+    if (!SGRPlayerToggleQueue()) SGRActivate(self.queue);
+}
+@end
+
+static __weak SGRQueueFront *sg_queueFront;
+
+static void followQueue(BOOL animated) {
+    SGRQueueFront *front = sg_queueFront;
+    UIView *queue = front.queue;
+    if (!queue) return;
+    BOOL open = SGRPlayerQueueOpen();
+    if ((front.disc.alpha > 0) == open) return;
+    queue.accessibilityTraits = (queue.accessibilityTraits & ~UIAccessibilityTraitSelected) | (open ? UIAccessibilityTraitSelected : 0);
+    SGRGlyphView *glyph = objc_getAssociatedObject(SGRFindByIdentifier(queue, @"Encore.IconView", &kQueueIconKey), &kStandInKey);
+    void (^mark)(void) = ^{
+        front.disc.alpha = open ? 1 : 0;
+        glyph.tintColor = open ? [UIColor colorWithWhite:0 alpha:0.8] : SGRSecondary();
+    };
+    if (animated && queue.window && !SGRPlayerIsTransitioning()) SGRAnimate(SGRMotionRespond, mark, nil);
+    else mark();
+}
+
+static void placeQueueFront(UIView *queue, UIView *glyph) {
+    static char kFrontKey;
+    SGRQueueFront *front = objc_getAssociatedObject(queue, &kFrontKey);
+    if (!queue || !SGEnabled(SGRKeyPlayerQueue)) {
+        [front.disc removeFromSuperview];
+        [front removeFromSuperview];
+        return;
     }
-    CGRect drawn = [glyph convertRect:glyph.bounds toView:arranged];
-    CGRect square = CGRectMake(CGRectGetMidX(drawn) - 22, CGRectGetMidY(drawn) - 22, 44, 44);
-    objc_setAssociatedObject(arranged, &kConnectHitKey, [NSValue valueWithCGRect:square], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if (!front) {
+        front = [SGRQueueFront new];
+        front.queue = queue;
+        objc_setAssociatedObject(queue, &kFrontKey, front, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    sg_queueFront = front;
+    if (front.disc.superview != queue) [queue insertSubview:front.disc atIndex:0];
+    if (front.superview != queue || queue.subviews.lastObject != front) [queue addSubview:front];
+    front.frame = touchSquare(glyph, queue);
+    // As high as the button, which clips.
+    CGFloat side = MIN(36, queue.bounds.size.height);
+    front.disc.bounds = CGRectMake(0, 0, side, side);
+    front.disc.layer.cornerRadius = side / 2;
+    front.disc.center = CGPointMake(front.center.x, CGRectGetMidY(queue.bounds));
+    followQueue(NO);
+}
+
+static __weak UIView *sg_connect;
+
+// The device's name on Connect: a MarqueeLabel on the phone's speaker and a plain Encore label on AirPods.
+static NSString *connectName(UIView *connect) {
+    UIView *label = SGFirstView(connect, ^BOOL(UIView *view) {
+        return ([view isKindOfClass:UILabel.class] || SGClassNamed(view.class, @"MarqueeLabel"))
+            && [view respondsToSelector:@selector(text)] && ((UILabel *)view).text.length > 0;
+    });
+    NSString *name = ((UILabel *)label).text ?: connect.accessibilityLabel;
+    return name.length ? name : nil;
 }
 
 // Connect's glyph, ready to be moved: Connect laid out first, since the glyph is unsized until it is (the first time the
-// player opens), and its device name hidden. The name is a MarqueeLabel on the phone's speaker and a plain Encore label
-// on AirPods; Connect holds nothing else that draws text. With no glyph yet the caller leaves Connect where Spotify put
-// it, and `host` looks again on the next turn of the run loop.
+// player opens), and its device name hidden; Connect holds nothing else that draws text. With no glyph yet the caller
+// leaves Connect where Spotify put it, and `host` looks again on the next turn of the run loop.
 UIView *SGRPlayerConnectGlyphIn(UIView *host, UIView *connect) {
-    [connect layoutIfNeeded];
+    if (connect) sg_connect = connect;
+    // From the host's own child down: until the view holding Connect is laid out, Connect sits half its width too far left
+    // in it, and the glyph measured there was moved that much too far right (over the DJ's Queue glyph with a long name).
+    UIView *child = connect;
+    while (child.superview && child.superview != host) child = child.superview;
+    [child layoutIfNeeded];
     UIView *glyph = connectGlyphIn(connect);
     static NSUInteger lookedAgain;   // a Connect with no glyph at all is left alone after this many
     if (glyph) lookedAgain = 0;
@@ -654,19 +756,41 @@ UIView *SGRPlayerConnectGlyphIn(UIView *host, UIView *connect) {
         __weak UIView *weakHost = host;
         dispatch_async(dispatch_get_main_queue(), ^{ [weakHost setNeedsLayout]; });
     }
-    __block NSString *connectName = nil;
     SGForEachView(connect, ^(UIView *view) {
-        if ([view isKindOfClass:UILabel.class] || SGClassNamed(view.class, @"MarqueeLabel")) {
-            if (!connectName && [view respondsToSelector:@selector(text)]) {
-                NSString *labelText = ((UILabel *)view).text;
-                if (labelText.length > 0) connectName = labelText;
-            }
-            SGRPlayerVanish(view);
-        }
+        if ([view isKindOfClass:UILabel.class] || SGClassNamed(view.class, @"MarqueeLabel")) SGRPlayerVanish(view);
     });
-    if (!connectName && connect.accessibilityLabel.length > 0) connectName = connect.accessibilityLabel;
-    if (glyph) standInForConnect((UIImageView *)glyph, connectName);
+    NSString *name = connectName(connect);
+    if (glyph) standInForConnect((UIImageView *)glyph, name);
+    // Another device of the same kind has the same glyph, and only its name says so.
+    static NSString *lastName;
+    if (name != lastName && ![name isEqualToString:lastName]) {
+        lastName = [name copy];
+        [NSNotificationCenter.defaultCenter postNotificationName:SGRPlayerRouteDidChangeNotification object:nil];
+    }
     return glyph;
+}
+
+void SGRPlayerShowRoute(SGRGlyphView *glyph) {
+    ensureRouteObserver();
+    BOOL lit = isRemoteConnectTarget() || sg_routeIsLocalAccessory;
+    UIImage *symbol = routeGlyph(connectTargetSymbol(lit), glyph.preferredSymbolConfiguration)
+                   ?: routeGlyph(kConnectSymbol, glyph.preferredSymbolConfiguration);
+    if (glyph.image != symbol) glyph.image = symbol;
+    glyph.tintColor = lit && SGEnabled(SGRKeyPlayerLitDevice) ? SGRPlayerLitColor() : SGRSecondary();
+}
+
+NSString *SGRPlayerRouteName(void) {
+    if (!isRemoteConnectTarget()) {
+        ensureRouteObserver();
+        return sg_routeIsLocalAccessory ? sg_routePortName : nil;
+    }
+    // Spotify's button spells the device out, its label vanished by the portrait footer but kept up to date.
+    return connectName(sg_connect);
+}
+
+// The view around the button has the tap that opens the picker (9.2.10); the button itself answers nothing.
+void SGRPlayerOpenConnect(void) {
+    if (!fireTapRecognizers(sg_connect)) SGRActivate(sg_connect);
 }
 
 #pragma mark - lower down
@@ -682,6 +806,9 @@ UIView *SGRPlayerConnectGlyphIn(UIView *host, UIView *connect) {
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
     UIView *row = self.row;
     if (!row.window || row.alpha < 0.01 || row.hidden) return nil;
+    UIView *name = SGRPlayerDeviceNameIn(row);   // outside the row's own bounds
+    UIView *named = [name hitTest:[name convertPoint:point fromView:self] withEvent:event];
+    if (named) return named;
     UIView *hit = [row hitTest:[row convertPoint:point fromView:self] withEvent:event];
     return hit == row ? nil : hit;
 }
@@ -712,6 +839,18 @@ static UIView *rowAbove(UIView *row) {
     return best;
 }
 
+// The stack moves its arranged views around with no pass of the footer.
+static void followStack(UIView *stack, UIView *row) {
+    static NSMapTable<UIView *, UIView *> *rows;
+    if (!rows) rows = [NSMapTable weakToWeakObjectsMapTable];
+    [rows setObject:row forKey:stack];
+    if (SGRObservesLayout(stack)) return;
+    SGRObserveLayout(stack, ^(UIView *laidOut) {
+        UIView *footer = [rows objectForKey:laidOut];
+        if (footer.superview == laidOut) SGRPlayerLowerRow(footer);
+    });
+}
+
 void SGRPlayerLowerRow(UIView *row) {
     UIView *stack = row.superview, *player = stack.superview;
     UIWindow *window = row.window;
@@ -737,13 +876,16 @@ void SGRPlayerLowerRow(UIView *row) {
     CGFloat share = volume ? 0 : kControlsShare, lift = volume ? kVolumeLift : 0;
     CGAffineTransform follow = CGAffineTransformMakeTranslation(0, controls ? round(move * share) - lift : 0);
     if (above && controls && !CGAffineTransformEqualToTransform(above.transform, follow)) above.transform = follow;
+    if (controls) SGRPlayerSpaceRows((UIStackView *)stack, above);
+    followStack(stack, row);
     SGRPlayerPaintCover(stack);
-    if (volume && !SGRPlayerPlaceVolume(stack, above, row, kVolumeMargin)) {
+    CGFloat side = SGRPlayerSide((UIStackView *)stack);
+    if (volume && !SGRPlayerPlaceVolume(stack, above, row, side)) {
         share = kControlsShare;
         follow = CGAffineTransformMakeTranslation(0, round(move * share));
         if (!CGAffineTransformEqualToTransform(above.transform, follow)) above.transform = follow;
     } else if (!volume) {
-        SGRPlayerPlaceVolume(stack, nil, row, kVolumeMargin);
+        SGRPlayerPlaceVolume(stack, nil, row, side);
     }
 
     SGRFooterReach *reach = objc_getAssociatedObject(row, &kReachKey);
@@ -752,9 +894,13 @@ void SGRPlayerLowerRow(UIView *row) {
         reach.row = row;
         objc_setAssociatedObject(row, &kReachKey, reach, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
-    if (reach.superview != player) [player addSubview:reach];
+    // Over the stack and Spotify's empty view under it. A switch to video and back to audio takes both out and puts them
+    // in again over the band, which then handed on no touch: the glyphs took only one that landed inside the stack.
+    NSArray<UIView *> *views = player.subviews;
+    if (reach.superview != player || [views indexOfObjectIdenticalTo:reach] < [views indexOfObjectIdenticalTo:stack]) [player addSubview:reach];
     CGRect stackFrame = [stack convertRect:stack.bounds toView:player];
-    CGRect drawn = [row convertRect:row.bounds toView:player];
+    UIView *name = SGRPlayerDeviceNameIn(row);
+    CGRect drawn = [row convertRect:name ? CGRectUnion(row.bounds, name.frame) : row.bounds toView:player];
     CGFloat from = CGRectGetMaxY(stackFrame);
     CGRect band = CGRectMake(CGRectGetMinX(drawn), from, drawn.size.width, MAX(0, CGRectGetMaxY(drawn) - from));
     if (!CGRectEqualToRect(reach.frame, band)) reach.frame = band;
@@ -765,6 +911,74 @@ void SGRPlayerLowerRow(UIView *row) {
               window.safeAreaInsets.bottom, controls ? @"follow" : @"stay", controls ? round(move * share) : 0, SGRPlayerVolumeOn() ? @"on" : @"off");
     });
 }
+
+#pragma mark - shuffle and repeat on the queue button
+
+static __weak UIView *sg_badgedQueue;
+
+// A light disc with `symbol` cut out of it.
+static UIImage *cutDisc(NSString *symbol) {
+    UIImage *glyph = [UIImage systemImageNamed:symbol withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:10 weight:UIImageSymbolWeightBold]];
+    return [[[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(21, 21)] imageWithActions:^(UIGraphicsImageRendererContext *context) {
+        [[UIColor colorWithWhite:1 alpha:SGRIncreaseContrast() ? 1 : 0.62] setFill];
+        [[UIBezierPath bezierPathWithOvalInRect:CGRectMake(0, 0, 21, 21)] fill];
+        CGSize size = glyph.size;
+        [glyph drawInRect:CGRectMake((21 - size.width) / 2, (21 - size.height) / 2, size.width, size.height)
+                blendMode:kCGBlendModeDestinationOut alpha:1];
+    }];
+}
+
+// Shuffle and repeat switched off under On the player leave nothing to say they are on: the queue button says it
+// for the hidden one, with a disc over its glyph's top right and a VoiceOver value.
+static void keepQueueBadge(SPTPlayerState *state) {
+    static char kBadgeViewKey, kShownKey, kContrastKey;
+    UIView *queue = sg_badgedQueue;
+    if (!queue) return;
+    SPTPlayerOptions *options = [state respondsToSelector:@selector(options)] ? state.options : nil;
+    NSMutableArray<NSString *> *on = [NSMutableArray array];
+    NSString *symbol = nil;
+    if (SGHidden(SGRKeyPlayerHideShuffle) && options.shufflingContext) {
+        symbol = @"shuffle";
+        [on addObject:SGL(@"Shuffle on")];
+    }
+    if (SGHidden(SGRKeyPlayerHideRepeat) && (options.repeatingTrack || options.repeatingContext)) {
+        symbol = symbol ?: options.repeatingTrack ? @"repeat.1" : @"repeat";
+        [on addObject:options.repeatingTrack ? SGL(@"Repeat one on") : SGL(@"Repeat on")];
+    }
+    NSString *value = on.count ? [on componentsJoinedByString:@", "] : nil;
+    UIImageView *badge = objc_getAssociatedObject(queue, &kBadgeViewKey);
+    NSString *shown = objc_getAssociatedObject(queue, &kShownKey);
+    // A button that never had a badge keeps whatever value Spotify gave it.
+    if (!value && !shown) return;
+    if (!badge) {
+        badge = [[UIImageView alloc] initWithFrame:CGRectMake(0, 0, 21, 21)];
+        objc_setAssociatedObject(queue, &kBadgeViewKey, badge, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        queue.clipsToBounds = NO;
+    }
+    if (badge.superview != queue) [queue addSubview:badge];
+    badge.center = CGPointMake(CGRectGetMidX(queue.bounds) + 20.5, CGRectGetMidY(queue.bounds) - 17.5);
+    if (![queue.accessibilityValue isEqualToString:value] && (value || queue.accessibilityValue)) queue.accessibilityValue = value;
+    // The disc is a picture, so it is drawn again when Increase Contrast changes too.
+    NSNumber *contrast = @(SGRIncreaseContrast());
+    if ((value == shown || [value isEqualToString:shown]) && [contrast isEqual:objc_getAssociatedObject(queue, &kContrastKey)]) return;
+    objc_setAssociatedObject(queue, &kShownKey, value, OBJC_ASSOCIATION_COPY_NONATOMIC);
+    objc_setAssociatedObject(queue, &kContrastKey, contrast, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    // The last disc stays in the view as it fades out.
+    if (symbol) badge.image = cutDisc(symbol);
+    void (^change)(void) = ^{ badge.alpha = symbol ? 1 : 0; };
+    if (!shown) badge.alpha = 0;
+    if (queue.window) SGRAnimate(SGRMotionRespond, change, nil);
+    else change();
+}
+
+// Repeat alone changing is a report, not a change (PlayerState.h), so every report is looked at.
+@interface SGRQueueBadgeWatcher : NSObject <SGPlayerStateObserver>
+@end
+@implementation SGRQueueBadgeWatcher
+- (void)playerStateDidReport:(SPTPlayerState *)state { keepQueueBadge(state); }
+- (void)playerStateDidChange:(SPTPlayerState *)state {}
+@end
+static SGRQueueBadgeWatcher *sg_badgeWatcher;
 
 %hook _TtC20NowPlaying_ModesImpl18FooterElementsUnit
 - (void)viewDidLayoutSubviews {
@@ -796,7 +1010,8 @@ void SGRPlayerLowerRow(UIView *row) {
     CGFloat connectFrom = glyph ? SGRPlayerTranslateArranged(arrangedAround(connect, host), glyph, CGPointMake(CGRectGetMidX(glyph.bounds), CGRectGetMidY(glyph.bounds)), host, round(width * kMiddle)) : -1;
 
     UIView *queue = SGRFindByIdentifier(host, @"QueueButtonNowPlaying", &kQueueKey);
-    standInForQueue((SPTEncoreIconView *)SGRFindByIdentifier(queue, @"Encore.IconView", &kQueueIconKey));
+    UIView *queueIcon = SGRFindByIdentifier(queue, @"Encore.IconView", &kQueueIconKey);
+    standInForQueue((SPTEncoreIconView *)queueIcon);
     CGFloat queueFrom = SGRPlayerTranslateArranged(arrangedAround(queue, host), queue, CGPointMake(CGRectGetMidX(queue.bounds), CGRectGetMidY(queue.bounds)), host, round(width * (rtl ? kLeading : kTrailing)));
 
     // Lyrics on the line of Spotify's own glyphs, not the unit's middle: with Spotify's AI prompt bar on the player
@@ -808,8 +1023,15 @@ void SGRPlayerLowerRow(UIView *row) {
     lyrics.center = CGPointMake(round(width * (rtl ? kTrailing : kLeading)), rowY);
     SGRPlayerLyricsChanged();
 
+    sg_badgedQueue = queue;
+    keepQueueBadge(SGPlayerState());
+
+    SGRPlayerPlaceDeviceName(host, glyph, width * (kMiddle - kLeading));
     SGRPlayerLowerRow(host);
     SGRPlayerCoverConnect(arrangedAround(connect, host), glyph);
+    UIView *queueDrawn = CGRectIsEmpty(queueIcon.bounds) ? queue : queueIcon;
+    coverQueue(queue, queueDrawn, arrangedAround(queue, host));
+    placeQueueFront(queue, queueDrawn);
 
     static dispatch_once_t once;
     dispatch_once(&once, ^{
@@ -841,7 +1063,6 @@ static char kGlyphSeenKey;
     NSValue *was = objc_getAssociatedObject(connect, &kGlyphSeenKey);
     if (was && CGRectEqualToRect(was.CGRectValue, seen)) return;
     objc_setAssociatedObject(connect, &kGlyphSeenKey, [NSValue valueWithCGRect:seen], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    if (!was) return;
     // The footer unit's view: the first ancestor a controller owns.
     for (UIView *v = connect.superview; v; v = v.superview) {
         if (!unitOf(v)) continue;
@@ -920,6 +1141,10 @@ static char kGlyphSeenKey;
 %ctor {
     if (!SGRedesignedUI()) return;
     %init;
+    if (SGHidden(SGRKeyPlayerHideShuffle) || SGHidden(SGRKeyPlayerHideRepeat)) {
+        sg_badgeWatcher = [SGRQueueBadgeWatcher new];
+        SGAddPlayerStateObserver(sg_badgeWatcher);
+    }
     if (SGRPlayerVolumeOn()) {
         %init(VolumeSlider);
         if (NSClassFromString(@"_TtC20Connect_VolumeUXImpl27RemoteVolumePopupController")) {

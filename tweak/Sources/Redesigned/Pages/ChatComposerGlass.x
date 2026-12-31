@@ -46,7 +46,7 @@ static void glassComposer(UIViewController *page) {
     SGRDarkenGlass(pane, &kComposeDim, kChatComposerRadius, SGRBarDim);
     UIView *element = field;
     for (UIView *v = field.superview; v && v != root; v = v.superview) {
-        if ([NSStringFromClass(v.class) containsString:@"ChatMessageComposeElementProps"]) {
+        if (SGClassNamed(v.class, @"ChatMessageComposeElementProps")) {
             element = v;
             break;
         }
@@ -68,12 +68,13 @@ static void glassComposer(UIViewController *page) {
     SGRChatComposerFollowTabBar();
 
     // Only the trailing 12pt arrow of the chat title is removed; the 24pt
-    // facepile and the title button (which opens chat details) stay active.
+    // facepile and the title button (which opens chat details) stay. The bar
+    // takes no touches: ChatHeaderGlass.x fires that button from the page.
     UIView *bar = page.navigationController.navigationBar;
     UIView *content = SGRChildNamed(bar, @"_UINavigationBarContentView");
     UIView *title = SGRChildNamed(content, @"_UINavigationBarTitleControl");
     SGForEachView(title, ^(UIView *v) {
-        if ([NSStringFromClass(v.class) isEqualToString:@"SPTEncoreIconView"] &&
+        if (SGClassIs(v.class, @"SPTEncoreIconView") &&
             v.bounds.size.width <= 14 && v.bounds.size.height <= 14 &&
             v.bounds.size.width > 1) SGRConceal(v);
     });

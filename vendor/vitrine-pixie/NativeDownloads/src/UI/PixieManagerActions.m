@@ -1,3 +1,4 @@
+#import "VitrineLook.h"
 #import "Localization.h"
 #import "PixieFeedback.h"
 #import "TrackExport.h"
@@ -58,7 +59,8 @@ static void SAPPresent(UIViewController *modal) {
         }];
         if (registered) return;
     }
-    [host presentViewController:modal animated:YES completion:nil];
+    if ([modal isKindOfClass:UIAlertController.class]) SAPPresentAlert(host, (UIAlertController *)modal);
+    else [host presentViewController:modal animated:YES completion:nil];
 }
 
 // The Pixie pages observe this on the main queue, so post it only from main.
@@ -207,9 +209,6 @@ static NSDictionary *SAPSourceReport(void) {
         source.lastPathComponent.length ? source.lastPathComponent : SAPL(@"не зарегистрирован",@"not registered"), route];
     return @{ @"report":report, @"diagnostics":message, @"journal_summary":@"",
         @"download_active":@(SAPTrackDownloadActive()), @"key_request_mode":SAPKeyRequestModeReport() };
-}
-+ (void)setKeyRequestMode:(NSInteger)mode completion:(void (^)(BOOL,NSString *))completion {
-    SAPSetKeyRequestMode(mode,completion);
 }
 + (void)refreshDownloadCompatibility:(void (^)(NSDictionary *))completion {
     SAPRefreshDownloadCompatibility(completion);

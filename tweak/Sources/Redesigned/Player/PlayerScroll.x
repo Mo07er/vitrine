@@ -21,9 +21,7 @@ static __weak UIScrollView *sg_loggedList;
 // Nothing scrolls under the header, which is in the list itself: the top edge's blur only blurs it. Set from the
 // list's own layout, since the first scroll waits for a finger.
 static void hideTopEdge(UIScrollView *list) {
-    if (@available(iOS 26.0, *)) {
-        if ([list.accessibilityIdentifier isEqualToString:kListIdentifier] && !list.topEdgeEffect.hidden) list.topEdgeEffect.hidden = YES;
-    }
+    if ([list.accessibilityIdentifier isEqualToString:kListIdentifier]) SGRHideTopEdge(list);
 }
 
 static void holdAtTop(UIScrollView *list) {
@@ -32,13 +30,19 @@ static void holdAtTop(UIScrollView *list) {
     CGPoint offset = list.contentOffset;
     if (offset.y <= top) return;
     CGFloat past = offset.y - top;
-    list.contentOffset = CGPointMake(offset.x, top);
+    CGPoint held = CGPointMake(offset.x, top);
+    // A plain write leaves the list decelerating in place, and a decelerating list takes the next tap to stop itself.
+    // The scroll this reports back is at the top, so it ends in the check above.
+    if (list.isDecelerating) [list setContentOffset:held animated:NO];
+    else list.contentOffset = held;
 
     if (sg_loggedList == list) return;
     sg_loggedList = list;
     SGLog(@"redesign player: scroll held at the top, %.0fpt up taken back (%@)", past, list.isDragging ? @"drag" : @"no finger");
 }
 
+// iOS 26 and later only: below it there is no edge effect, and every collection view's layout would call in for nothing.
+%group SGRPlayerTopEdge
 %hook UICollectionView
 - (void)didMoveToWindow {
     %orig;
@@ -49,6 +53,7 @@ static void holdAtTop(UIScrollView *list) {
     %orig;
     hideTopEdge(self);
 }
+%end
 %end
 
 %hook _TtC21NowPlaying_ScrollImpl23NPVScrollViewController
@@ -117,6 +122,9 @@ static void scrubEnded(void) {
 %ctor {
     if (!SGRedesignedUI()) return;
     %init;
+    if (@available(iOS 26.0, *)) {
+        %init(SGRPlayerTopEdge);
+    }
     SGRequireClasses(@[
         @"_TtC21NowPlaying_ScrollImpl23NPVScrollViewController",
         @"_TtC21NowPlaying_ScrollImpl28NPVTapToScrollViewController",

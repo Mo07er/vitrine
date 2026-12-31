@@ -7,7 +7,8 @@
 // keeps them apart and names the music's output (SGPlayerMusicOutput), and that one gets a render notify:
 // after each render, the buffer bound for the speaker is mixed to mono and handed to the analyzer
 // (SGMusicAnalyzer.h) on the render thread, which puts what it hears into a ring of events. A notify stays on
-// a unit that was the music's once and does nothing there, so the one analyzer never hears two outputs. That
+// a unit that was the music's once and does nothing there, and a flag lets one render thread in at a time
+// while the music moves between outputs, so the one analyzer never hears two outputs. That
 // buffer is in the unit's output format, the hardware's, not the one Spotify hands the unit (in the simulator
 // 48 kHz float with a buffer per channel, whatever the client: harness/audio-effects/sim, harness/haptics/sim),
 // so the analyzer runs at the hardware's rate, and Shared/Player says when it changes. The render timestamp says when
@@ -42,6 +43,7 @@
 #import <pthread.h>
 #import <stdatomic.h>
 #import "Core/SGCore.h"
+#import "Shared/AudioEffects/AudioEffects.h"
 #import "Shared/Player/SpeedPitch.h"
 #import "Haptics.h"
 #import "SGMusicAnalyzer.h"
@@ -113,7 +115,7 @@ static void pushEvent(const SGMusicEvent *event, void *context) {
     unsigned tail = atomic_load_explicit(&sg_tail, memory_order_relaxed);
     if (head - tail >= kRingSize) return;
     sg_ring[head & (kRingSize - 1)] = *event;
-    atomic_store_explicit(&sg_head, head + 1, memory_order_relaxed);
+    atomic_store_explicit(&sg_head, head + 1, memory_order_release);   // the event before the head that shows it
 }
 
 static inline float sampleAt(const void *data, UInt32 index, UInt32 bytes, BOOL isFloat, UInt32 fraction) {
@@ -127,33 +129,30 @@ static inline float sampleAt(const void *data, UInt32 index, UInt32 bytes, BOOL 
 
 // The hardware's format is float with a buffer per channel, but it is read rather than assumed (readFormat),
 // and buffers not laid out the way it says are left alone rather than read as noise: the format read at the
-// start can be a moment old. `refCon` is the unit; only the music's output is heard.
-static OSStatus rendered(void *refCon, AudioUnitRenderActionFlags *flags, const AudioTimeStamp *timestamp, UInt32 bus,
-                         UInt32 frames, AudioBufferList *data) {
-    if (!(*flags & kAudioUnitRenderAction_PostRender) || bus != 0 || !data || !data->mNumberBuffers || !frames) return noErr;
-    if (!atomic_load_explicit(&sg_listening, memory_order_relaxed) || refCon != SGPlayerMusicOutput()) return noErr;
-    if (*flags & kAudioUnitRenderAction_OutputIsSilence) return noErr;
+// start can be a moment old.
+static void hear(AudioUnitRenderActionFlags flags, const AudioTimeStamp *timestamp, UInt32 frames, const AudioBufferList *data) {
+    if (flags & kAudioUnitRenderAction_OutputIsSilence) return;
 
     uint64_t layout = atomic_load_explicit(&sg_layout, memory_order_relaxed);
     UInt32 formatFlags = (UInt32)layout, channels = (UInt32)(layout >> 32) & 0xffff, bytes = (UInt32)(layout >> 48);
     BOOL isFloat = (formatFlags & kAudioFormatFlagIsFloat) != 0;
     BOOL split = (formatFlags & kAudioFormatFlagIsNonInterleaved) != 0;
     UInt32 fraction = (formatFlags & kLinearPCMFormatFlagsSampleFractionMask) >> kLinearPCMFormatFlagsSampleFractionShift;
-    if ((bytes != 2 && bytes != 4) || channels < 1) return noErr;
+    if ((bytes != 2 && bytes != 4) || channels < 1) return;
     BOOL fits = split ? data->mNumberBuffers == channels : data->mNumberBuffers == 1 && data->mBuffers[0].mNumberChannels == channels;
     for (UInt32 b = 0; fits && b < data->mNumberBuffers; b++) {
         fits = data->mBuffers[b].mData && data->mBuffers[b].mDataByteSize == frames * bytes * (split ? 1 : channels);
     }
     if (!fits) {
         atomic_fetch_add_explicit(&sg_skipped, 1, memory_order_relaxed);
-        return noErr;
+        return;
     }
 
     double sampleRate = loadDouble(&sg_sampleRateBits);
     static double analyzedRate;
     static unsigned analyzedGeneration;
     unsigned generation = atomic_load_explicit(&sg_generation, memory_order_relaxed);
-    if (sampleRate <= 0) return noErr;
+    if (sampleRate <= 0) return;
     if (sampleRate != analyzedRate || generation != analyzedGeneration) {
         SGMusicAnalyzerReset(&sg_analyzer, sampleRate, 1 / sg_secondsPerTick);
         analyzedRate = sampleRate;
@@ -167,9 +166,11 @@ static OSStatus rendered(void *refCon, AudioUnitRenderActionFlags *flags, const 
 
     uint64_t hostTime = (timestamp->mFlags & kAudioTimeStampHostTimeValid) ? timestamp->mHostTime : mach_absolute_time();
     unsigned headBefore = atomic_load_explicit(&sg_head, memory_order_relaxed);
+    // Rain or noise under the music would tap and rumble too.
+    BOOL alone = frames <= kMonoFrames && SGAudioMusicAlone(timestamp->mHostTime, sg_mono, frames);
     for (UInt32 done = 0; done < frames;) {
         UInt32 count = MIN(frames - done, (UInt32)kMonoFrames);
-        for (UInt32 i = 0; i < count; i++) {
+        for (UInt32 i = 0; i < count && !alone; i++) {
             UInt32 at = (done + i) * stride;
             sg_mono[i] = 0.5f * (sampleAt(left, at, bytes, isFloat, fraction) + sampleAt(right, at + rightOffset, bytes, isFloat, fraction));
         }
@@ -178,6 +179,20 @@ static OSStatus rendered(void *refCon, AudioUnitRenderActionFlags *flags, const 
         done += count;
     }
     if (atomic_load_explicit(&sg_head, memory_order_relaxed) != headBefore) dispatch_semaphore_signal(sg_wake);
+}
+
+// Held while a render thread is in the analyzer, the mono lane or the ring, which have one writer. The music's
+// output can move while the old one is still inside: the new one's buffer then goes unheard.
+static atomic_flag sg_inNotify = ATOMIC_FLAG_INIT;
+
+// `refCon` is the unit; only the music's output is heard.
+static OSStatus rendered(void *refCon, AudioUnitRenderActionFlags *flags, const AudioTimeStamp *timestamp, UInt32 bus,
+                         UInt32 frames, AudioBufferList *data) {
+    if (!(*flags & kAudioUnitRenderAction_PostRender) || bus != 0 || !data || !data->mNumberBuffers || !frames) return noErr;
+    if (!atomic_load_explicit(&sg_listening, memory_order_relaxed) || refCon != SGPlayerMusicOutput()) return noErr;
+    if (atomic_flag_test_and_set_explicit(&sg_inNotify, memory_order_acquire)) return noErr;
+    hear(*flags, timestamp, frames, data);
+    atomic_flag_clear_explicit(&sg_inNotify, memory_order_release);
     return noErr;
 }
 
@@ -287,21 +302,25 @@ static void stopRumble(NSTimeInterval at) {
     sg_rumbling = NO;
 }
 
-static BOOL startEngine(void) {
-    static BOOL supported, checked;
-    static double retryAt;
-    if (!checked) {
-        checked = YES;
+static BOOL hasHaptics(void) {
+    static BOOL supported;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
         supported = CHHapticEngine.capabilitiesForHardware.supportsHaptics;
         if (!supported) SGLog(@"music haptics: this device has no Taptic Engine for Core Haptics");
-    }
-    if (!supported) return NO;
+    });
+    return supported;
+}
+
+static BOOL startEngine(void) {
+    static double retryAt;
+    if (!hasHaptics()) return NO;
     NSError *error = nil;
     if (!sg_engine) {
         // Spotify's own session rather than a new one, and haptics only, so nothing touches its audio.
         sg_engine = [[CHHapticEngine alloc] initWithAudioSession:AVAudioSession.sharedInstance error:&error];
         if (!sg_engine) {
-            SGLog(@"music haptics: no haptic engine: %@", error);
+            SGLog(@"music haptics: no haptic engine: %@", SGErrorCode(error));
             return NO;
         }
         sg_engine.playsHapticsOnly = YES;
@@ -322,7 +341,7 @@ static BOOL startEngine(void) {
     if (![sg_engine startAndReturnError:&error]) {
         retryAt = now + kStartRetryAfter;
         static int logged;
-        if (logged++ < 3) SGLog(@"music haptics: the engine did not start: %@", error);
+        if (logged++ < 3) SGLog(@"music haptics: the engine did not start: %@", SGErrorCode(error));
         return NO;
     }
     sg_engineRunning = YES;
@@ -372,7 +391,7 @@ static void playTap(const SGMusicEvent *event) {
     id<CHHapticPatternPlayer> player = pattern ? [sg_engine createPlayerWithPattern:pattern error:&error] : nil;
     if (!player || ![player startAtTime:at error:&error]) {
         static int logged;
-        if (logged++ < 3) SGLog(@"music haptics: a tap did not play: %@", error);
+        if (logged++ < 3) SGLog(@"music haptics: a tap did not play: %@", SGErrorCode(error));
         handleEngineStopped(error);
         return;
     }
@@ -399,7 +418,7 @@ static void playPreview(BOOL rumbles) {
     CHHapticPattern *pattern = [[CHHapticPattern alloc] initWithEvents:events parameters:@[] error:&error];
     id<CHHapticPatternPlayer> player = pattern ? [sg_engine createPlayerWithPattern:pattern error:&error] : nil;
     if (!player || ![player startAtTime:CHHapticTimeImmediate error:&error]) {
-        SGLog(@"music haptics: the preview did not play: %@", error);
+        SGLog(@"music haptics: the preview did not play: %@", SGErrorCode(error));
         handleEngineStopped(error);
     }
 }
@@ -434,7 +453,7 @@ static void playLevel(const SGMusicEvent *event) {
         sg_rumble.loopEnabled = YES;
         if (!sg_rumble) {
             static int logged;
-            if (logged++ < 3) SGLog(@"music haptics: no rumble: %@", error);
+            if (logged++ < 3) SGLog(@"music haptics: no rumble: %@", SGErrorCode(error));
             handleEngineStopped(error);
             return;
         }
@@ -447,7 +466,7 @@ static void playLevel(const SGMusicEvent *event) {
         [sg_rumble sendParameters:controls atTime:CHHapticTimeImmediate error:nil];
         if (![sg_rumble startAtTime:at error:&error]) {
             static int logged;
-            if (logged++ < 3) SGLog(@"music haptics: the rumble did not start: %@", error);
+            if (logged++ < 3) SGLog(@"music haptics: the rumble did not start: %@", SGErrorCode(error));
             handleEngineStopped(error);
             sg_rumble = nil;
             return;
@@ -638,7 +657,6 @@ static void readLatency(void) {
     if (logged++ < 6) SGLog(@"music haptics: output latency %.0f ms, IO buffer %.0f ms, route %@", session.outputLatency * 1000, session.IOBufferDuration * 1000, session.currentRoute.outputs.firstObject.portType);
 }
 
-// Everywhere: on, and SpringBoard there to play.
 static BOOL everywhere(void) {
     return SGFlag(SGKeyMusicHapticsEverywhere, NO) && SGHapticRelayAvailable();
 }
@@ -646,7 +664,8 @@ static BOOL everywhere(void) {
 static void updateListening(void) {
     BOOL active = atomic_load(&sg_active);
     BOOL relay = !active && everywhere() && !SGHapticRelayQuiet();
-    BOOL listening = SGMusicHapticsOn() && (active || relay) && !atomic_load(&sg_systemCovers);
+    // In front, a device with no Taptic Engine has nothing to play, so the analyzer stays off.
+    BOOL listening = SGMusicHapticsOn() && (relay || (active && hasHaptics())) && !atomic_load(&sg_systemCovers);
     BOOL relayChanged = atomic_exchange(&sg_relay, relay) != relay;
     if (atomic_exchange(&sg_listening, listening) == listening) {
         if (relayChanged && sg_wake) dispatch_semaphore_signal(sg_wake);
@@ -672,7 +691,10 @@ void SGMusicHapticsSetSystemCovers(BOOL covers) {
     if (atomic_exchange(&sg_systemCovers, covers) == covers || !sg_wake) return;
     if (SGMusicHapticsOn()) SGLog(@"music haptics: %@", covers ? @"iOS's own covers this song, standing down" : @"iOS's own does not play this song, playing along");
     updateListening();
+    [NSNotificationCenter.defaultCenter postNotificationName:SGSystemMusicHapticsChangedNotification object:nil];
 }
+
+BOOL SGMusicHapticsSystemCovers(void) { return atomic_load(&sg_systemCovers); }
 
 static void readSettings(void) {
     storeDouble(&sg_strengthBits, SGHapticsStrength(SGKeyMusicStrength));
@@ -717,9 +739,11 @@ void SGMusicHapticsWatchTaps(void (^watcher)(float intensity)) {
     sg_wake = dispatch_semaphore_create(0);
     readSettings();
     NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+    // posted on main: HapticsSettings.m posts it from the Vibrations page's switches, whose actions UIKit runs on main.
     [center addObserverForName:SGMusicHapticsSwitchesChangedNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
         updateListening();
     }];
+    // posted on main: SGHapticRelay.m posts it from a notify_register_dispatch handler on the main queue.
     [center addObserverForName:SGHapticRelayAvailableNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
         updateListening();
     }];

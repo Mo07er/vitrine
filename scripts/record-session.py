@@ -25,6 +25,7 @@ try:
     import readline  # noqa: F401  arrow keys and history at the prompt
 except ImportError:
     pass
+import shutil
 import subprocess
 import sys
 import time
@@ -106,9 +107,9 @@ SESSION = [
 
 CHECKLIST = """Before recording, the phone needs:
   1. the FLEX build of the mod on it: make install FLEX=1 (only that build serves the tree)
-  2. stock Spotify: Mod Settings → Mod → Export settings (keep the file), then Reset all settings.
+  2. stock Spotify: Vitrine settings → About → Export settings (keep the file), then Reset all settings.
      Spotify restarts with every switch off; close the welcome tour if it comes up.
-     Afterward, Mod Settings → Mod → Import settings brings your settings back.
+     Afterward, Vitrine settings → About → Import settings brings your settings back.
   3. Spotify open in the foreground, the phone unlocked and on USB."""
 
 HELP = """  Enter         save a snapshot of what the phone shows
@@ -383,6 +384,9 @@ def main():
 
     tunnel = None
     if url is None:
+        for tool in ("idevice_id", "iproxy"):
+            if not shutil.which(tool):
+                sys.exit(f"{tool} not found: brew install libimobiledevice")
         if subprocess.run(["idevice_id", "-l"], capture_output=True, text=True).stdout.strip() == "":
             sys.exit("no iPhone on USB: plug it in, unlock it, tap Trust if asked, then run again")
         tunnel = subprocess.Popen(["iproxy", f"{PORT}:{PORT}"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

@@ -1,7 +1,7 @@
 #!/bin/sh
 # Builds the now playing check for the Mac, as a Mac Catalyst tool: the two hooks of the now playing setter
-# through Logos as the tweak builds them, Karaoke's timing, and main.m. Runs it with lock screen lyrics off
-# and on.
+# through Logos as the tweak builds them, Karaoke's timing, and main.m. Runs it with lock screen lyrics off,
+# on, and on with Artist in the title.
 set -e
 # SRC may point at another checkout of tweak/Sources (an older commit, to see a bug before its fix).
 SRC=${SRC:-$(cd "$(dirname "$0")/../../tweak/Sources" && pwd)}
@@ -18,8 +18,13 @@ SDK=$(xcrun --sdk macosx --show-sdk-path)
 xcrun clang -target arm64-apple-ios18.0-macabi -isysroot "$SDK" -iframework "$SDK/System/iOSSupport/System/Library/Frameworks" \
     -fobjc-arc -g -O0 -Wall -I"$SRC" -I"$SRC/Shared/LockScreenLyrics" \
     "$(dirname "$0")/main.m" "$OUT/gen/LockScreenLyrics.m" "$OUT/gen/NowPlayingExtras.m" \
-    "$SRC/Shared/Lyrics/KaraokeTiming.m" "$SRC/Shared/Lyrics/KaraokeBody.m" "$SRC/Shared/Lyrics/Romanise.m" "$SRC/Shared/AdBlock/Protobuf.m" \
-    -framework UIKit -framework MediaPlayer -o "$OUT/now-playing"
+    "$SRC/Shared/Player/PlayerVoice.m" "$SRC/Shared/Lyrics/KaraokeTiming.m" "$SRC/Shared/Lyrics/KaraokeBody.m" "$SRC/Shared/Lyrics/Romanise.m" "$SRC/Shared/AdBlock/Protobuf.m" \
+    -framework UIKit -framework CoreGraphics -framework MediaPlayer -o "$OUT/now-playing"
 
-"$OUT/now-playing"
-LSL=1 "$OUT/now-playing"
+# Side by side: they mostly wait on the clock.
+("$OUT/now-playing" > "$OUT/off.out" 2>&1 || touch "$OUT/failed") &
+(LSL=1 "$OUT/now-playing" > "$OUT/on.out" 2>&1 || touch "$OUT/failed") &
+(LSL=1 TITLE=1 "$OUT/now-playing" > "$OUT/title.out" 2>&1 || touch "$OUT/failed") &
+wait
+cat "$OUT"/*.out
+[ ! -e "$OUT/failed" ]

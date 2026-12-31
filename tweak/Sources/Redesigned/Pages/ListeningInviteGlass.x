@@ -3,6 +3,7 @@
 // common cell pass to the specific InviteCarouselItemElement before touching it.
 #import "Core/SGCore.h"
 #import "Redesigned/Kit/SGRKit.h"
+#import "Shared/Navigation/StockTabs.h"
 
 static char kInviteGlass, kInvitePlus;
 
@@ -12,12 +13,10 @@ static void dressInvite(UIView *host) {
     if (!host) return;
     // The cell and the generic ElementView have different immediate children.
     // Search only their small subtree for the named 72pt Invite Friends item.
-    __block UIView *button = nil;
-    SGForEachView(host, ^(UIView *v) {
-        if (!button && [v.accessibilityLabel isEqualToString:@"Invite Friends"] &&
-            [v isMemberOfClass:UIView.class] && v.bounds.size.width >= 70 &&
-            v.bounds.size.width <= 74 && v.bounds.size.height >= 75 &&
-            v.bounds.size.height <= 83) button = v;
+    UIView *button = SGFirstView(host, ^BOOL(UIView *v) {
+        return [v isMemberOfClass:UIView.class] &&
+               v.bounds.size.width >= 70 && v.bounds.size.width <= 74 && v.bounds.size.height >= 75 &&
+               v.bounds.size.height <= 83 && SGSpotifySays(v.accessibilityLabel, @"Invite Friends");
     });
     UIView *disc = nil;
     for (UIView *v in button.subviews) {
@@ -38,8 +37,8 @@ static void dressInvite(UIView *host) {
         disc.frame = frame;
     }
     for (UIView *sub in button.subviews) {
-        if (![NSStringFromClass(sub.class) isEqualToString:@"SPTEncoreLabel"] ||
-            ![sub.accessibilityLabel isEqualToString:@"Invite Friends"]) continue;
+        if (!SGClassIs(sub.class, @"SPTEncoreLabel") ||
+            !SGSpotifySays(sub.accessibilityLabel, @"Invite Friends")) continue;
         if (fabs(sub.frame.origin.y - 68) > 0.5) {
             CGRect frame = sub.frame;
             frame.origin.y = 68;
@@ -50,8 +49,8 @@ static void dressInvite(UIView *host) {
     // The empty avatar's background covers the glass. The plus glyph is a
     // sibling of the avatar, so concealing the empty plate keeps the glyph.
     for (UIView *sub in disc.subviews) {
-        if ([NSStringFromClass(sub.class) containsString:@"Encore_FaceKit"] &&
-            [NSStringFromClass(sub.class) containsString:@"AvatarView"])
+        if (SGClassNamed(sub.class, @"Encore_FaceKit") &&
+            SGClassNamed(sub.class, @"AvatarView"))
             SGRConceal(sub);
     }
     // Spotify's 16pt Encore icon embeds its glyph in a 16pt drawing and
@@ -59,7 +58,7 @@ static void dressInvite(UIView *host) {
     // not enlarge or centre the glyph. Hide that icon and draw a centred
     // system symbol above the glass; leave the tap target and label intact.
     for (UIView *sub in disc.subviews) {
-        if ([NSStringFromClass(sub.class) isEqualToString:@"SPTEncoreIconView"])
+        if (SGClassIs(sub.class, @"SPTEncoreIconView"))
             SGRConceal(sub);
     }
     SGRGlassFlatBox(disc, &kInviteGlass, NO);

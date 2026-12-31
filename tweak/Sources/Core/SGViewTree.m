@@ -1,5 +1,7 @@
 #import "SGViewTree.h"
+#import <objc/message.h>
 #import <objc/runtime.h>
+#import <os/lock.h>
 
 void SGForEachView(UIView *view, void (^fn)(UIView *)) {
     fn(view);
@@ -39,39 +41,67 @@ BOOL SGIsRow(UIView *view) {
     return [view isKindOfClass:UIStackView.class] && view.bounds.size.width > 200 && ((UIStackView *)view).arrangedSubviews.count >= 2;
 }
 
-// Depth first, as SGForEachView walks, stopping at the first view `match` accepts.
-static UIView *firstMatch(UIView *view, BOOL (^match)(UIView *view)) {
+UIView *SGFirstView(UIView *view, BOOL (^match)(UIView *view)) {
     if (match(view)) return view;
     for (UIView *sub in view.subviews) {
-        UIView *found = firstMatch(sub, match);
+        UIView *found = SGFirstView(sub, match);
         if (found) return found;
     }
     return nil;
 }
 
 UIStackView *SGRowIn(UIView *host) {
-    return (UIStackView *)firstMatch(host, ^BOOL(UIView *v) { return SGIsRow(v); });
+    return (UIStackView *)SGFirstView(host, ^BOOL(UIView *v) { return SGIsRow(v); });
 }
 
-BOOL SGClassNamed(Class cls, NSString *marker) {
+typedef NS_ENUM(NSInteger, SGNameTest) { SGNameContains, SGNameEndsWith, SGNameIs, SGNameStartsWith };
+
+// One answer per class and marker, kept in `cache`. Markers are literals, so the outer level goes by the pointer and
+// never hashes the string. The lock lets a layer's paint hook ask off the main thread.
+static BOOL classAnswer(NSMapTable<NSString *, NSMutableDictionary *> *__strong *cache, Class cls, NSString *marker, SGNameTest test) {
     if (!cls || !marker) return NO;
-    // Markers are literals, so the outer level goes by the pointer and never hashes the string.
-    static NSMapTable<NSString *, NSMutableDictionary *> *cache;
-    if (!cache) cache = [NSMapTable mapTableWithKeyOptions:NSPointerFunctionsOpaqueMemory | NSPointerFunctionsOpaquePersonality
-                                              valueOptions:NSPointerFunctionsStrongMemory];
-    NSMutableDictionary *answers = [cache objectForKey:marker];
-    if (!answers) [cache setObject:(answers = [NSMutableDictionary dictionary]) forKey:marker];
+    static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
+    // One section: a miss works out its answer under the lock, once per class and marker, and calls nothing that
+    // takes it again.
+    os_unfair_lock_lock(&lock);
+    if (!*cache) *cache = [NSMapTable mapTableWithKeyOptions:NSPointerFunctionsOpaqueMemory | NSPointerFunctionsOpaquePersonality
+                                                valueOptions:NSPointerFunctionsStrongMemory];
+    NSMutableDictionary *answers = [*cache objectForKey:marker];
+    if (!answers) [*cache setObject:(answers = [NSMutableDictionary dictionary]) forKey:marker];
     NSNumber *answer = answers[(id<NSCopying>)cls];
-    if (!answer) answers[(id<NSCopying>)cls] = answer = @([NSStringFromClass(cls) containsString:marker]);
+    if (!answer) {
+        NSString *name = NSStringFromClass(cls);
+        answers[(id<NSCopying>)cls] = answer = @(test == SGNameContains ? [name containsString:marker]
+                                                 : test == SGNameEndsWith ? [name hasSuffix:marker]
+                                                 : test == SGNameIs ? [name isEqualToString:marker]
+                                                 : [name hasPrefix:marker]);
+    }
+    os_unfair_lock_unlock(&lock);
     return answer.boolValue;
 }
 
+BOOL SGClassNamed(Class cls, NSString *marker) {
+    static NSMapTable *cache;
+    return classAnswer(&cache, cls, marker, SGNameContains);
+}
+
+BOOL SGClassEndsWith(Class cls, NSString *suffix) {
+    static NSMapTable *cache;
+    return classAnswer(&cache, cls, suffix, SGNameEndsWith);
+}
+
+BOOL SGClassIs(Class cls, NSString *name) {
+    static NSMapTable *cache;
+    return classAnswer(&cache, cls, name, SGNameIs);
+}
+
+BOOL SGClassStartsWith(Class cls, NSString *prefix) {
+    static NSMapTable *cache;
+    return classAnswer(&cache, cls, prefix, SGNameStartsWith);
+}
+
 BOOL SGHasClass(UIView *root, NSString *marker) {
-    __block BOOL found = NO;
-    SGForEachView(root, ^(UIView *v) {
-        if (!found && SGClassNamed(v.class, marker)) found = YES;
-    });
-    return found;
+    return SGFirstView(root, ^BOOL(UIView *v) { return SGClassNamed(v.class, marker); }) != nil;
 }
 
 @interface SGWeakBox : NSObject
@@ -81,7 +111,6 @@ BOOL SGHasClass(UIView *root, NSString *marker) {
 @implementation SGWeakBox
 @end
 
-// The view remembered on `root` under `key`, while it still matches and is still under `root`.
 static UIView *remembered(UIView *root, const void *key, BOOL (^match)(UIView *view)) {
     SGWeakBox *box = objc_getAssociatedObject(root, key);
     UIView *cached = box.value;
@@ -101,12 +130,12 @@ UIView *SGFindRemembered(UIView *root, const void *key, BOOL (^match)(UIView *vi
     if (!root) return nil;
     UIView *found = remembered(root, key, match);
     if (found) return found;
-    found = firstMatch(root, match);
+    found = SGFirstView(root, match);
     if (found) remember(root, key, found);
     return found;
 }
 
-// Depth first like firstMatch, testing every key still wanted at each view, so each takes the first view it
+// Depth first like SGFirstView, testing every key still wanted at each view, so each takes the first view it
 // accepts; done once every key has one.
 static void matchAll(UIView *view, NSUInteger count, BOOL (^match)(NSUInteger i, UIView *view), UIView *__strong out[], NSUInteger *left) {
     for (NSUInteger i = 0; i < count; i++) {
@@ -137,6 +166,15 @@ UIView *SGFindIdentifier(UIView *root, NSString *prefix, const void *key) {
     return SGFindRemembered(root, key, ^BOOL(UIView *v) { return [v.accessibilityIdentifier hasPrefix:prefix]; });
 }
 
+UIView *SGCellContent(UIView *cell) {
+    for (UIView *sub in cell.subviews) {
+        if (!SGClassEndsWith(sub.class, @"ElevatedContentProxyView")) continue;
+        Ivar ivar = class_getInstanceVariable(sub.class, "elevatedView");
+        return (ivar ? object_getIvar(sub, ivar) : nil) ?: cell;
+    }
+    return cell;
+}
+
 void SGFindIdentifiers(UIView *root, NSUInteger count, NSString *const prefixes[], const void *const keys[], UIView *__strong out[]) {
     SGFindRememberedAll(root, count, keys, ^BOOL(NSUInteger i, UIView *v) { return [v.accessibilityIdentifier hasPrefix:prefixes[i]]; }, out);
 }
@@ -150,10 +188,10 @@ void SGStripBackgrounds(UIView *view) {
     Class cls = view.class;
     // The karaoke views paint nothing to strip and hold a label for every word in sight.
     if (SGClassNamed(cls, @"SGRKaraoke")) return;
-    if (!SGKeepsColor(view)) view.layer.backgroundColor = NULL;
-    if ([view.layer isKindOfClass:CAGradientLayer.class] || SGClassNamed(cls, @"GradientView")) view.hidden = YES;
+    if (!SGKeepsColor(view) && view.layer.backgroundColor) view.layer.backgroundColor = NULL;
+    if (!view.hidden && ([view.layer isKindOfClass:CAGradientLayer.class] || SGClassNamed(cls, @"GradientView"))) view.hidden = YES;
     for (CALayer *layer in view.layer.sublayers) {
-        if ([layer isKindOfClass:CAGradientLayer.class]) layer.hidden = YES;
+        if (!layer.hidden && [layer isKindOfClass:CAGradientLayer.class]) layer.hidden = YES;
     }
     for (UIView *sub in view.subviews) SGStripBackgrounds(sub);
 }
@@ -196,4 +234,23 @@ BOOL SGIsFaintWhite(CGColorRef color) {
     size_t n = CGColorGetNumberOfComponents(color);
     for (size_t i = 0; i + 1 < n; i++) if (c[i] < 0.9) return NO;
     return n >= 2;
+}
+
+// iOS 27.1's reserved regions, called by name: the SDK that builds a release may be older.
+CGRect SGFoldIn(UIView *view) {
+    SEL regions = NSSelectorFromString(@"reservedRegionsOfKind:options:");
+    if (![view respondsToSelector:regions]) return CGRectZero;
+    id kind = ((id (*)(id, SEL))objc_msgSend)(NSClassFromString(@"UIViewReservedRegionKind"), NSSelectorFromString(@"divisionRegionKind"));
+    const NSUInteger includeInactive = 1;
+    for (id region in ((NSArray *(*)(id, SEL, id, NSUInteger))objc_msgSend)(view, regions, kind, includeInactive)) {
+        CGRect frame = [[region valueForKey:@"frame"] CGRectValue];
+        if (frame.size.height > frame.size.width) return frame;
+    }
+    return CGRectZero;
+}
+
+void SGKeepInFront(UIView *parent, NSArray<UIView *> *views) {
+    NSArray<UIView *> *now = parent.subviews;
+    if (now.count >= views.count && [[now subarrayWithRange:NSMakeRange(now.count - views.count, views.count)] isEqualToArray:views]) return;
+    for (UIView *view in views) [parent bringSubviewToFront:view];
 }

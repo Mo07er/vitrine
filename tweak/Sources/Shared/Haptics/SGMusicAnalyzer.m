@@ -81,7 +81,6 @@ static void resetBand(SGMusicBand *band) {
     band->armed = 1;
 }
 
-// A band is loud at its recent peak, or at the tuning's loud level when it has been quieter than that.
 static inline float loudDbOf(const SGMusicBand *band, const BandTuning *tuning) {
     return band->peakDb > tuning->loudDb ? band->peakDb : tuning->loudDb;
 }
@@ -104,6 +103,10 @@ void SGMusicAnalyzerReset(SGMusicAnalyzer *analyzer, double sampleRate, double t
     resetBand(&analyzer->snap);
     resetBand(&analyzer->mid);
     analyzer->sinceKick = 1 << 20;
+    double hop = (double)analyzer->hopFrames / sampleRate;
+    analyzer->brightnessDecay = 1 - exp(-hop / kBrightnessSeconds);
+    analyzer->bassAttackDecay = 1 - exp(-hop / kBassAttackSeconds);
+    analyzer->bassReleaseDecay = 1 - exp(-hop / kBassReleaseSeconds);
 }
 
 static double hopDuration(const SGMusicAnalyzer *analyzer) {
@@ -201,7 +204,7 @@ static void endHop(SGMusicAnalyzer *analyzer, SGMusicEmit emit, void *context) {
     // Brightness: how much of the sound is over 2 kHz, where 0.25 of the energy is already very bright.
     float share = full > 1e-12 ? (float)(high / full) : 0;
     float bright = clamp01(share / 0.25f);
-    analyzer->brightness += (bright - analyzer->brightness) * (1 - exp(-hop / kBrightnessSeconds));
+    analyzer->brightness += (bright - analyzer->brightness) * analyzer->brightnessDecay;
 
     double midAverage;
     float midInstant = track(analyzer, &analyzer->mid, kSnapTuning.windowHops, analyzer->midSum / n, &midAverage);
@@ -225,8 +228,8 @@ static void endHop(SGMusicAnalyzer *analyzer, SGMusicEmit emit, void *context) {
         }
     }
 
-    double coefficient = low > analyzer->bassEnvelope ? kBassAttackSeconds : kBassReleaseSeconds;
-    analyzer->bassEnvelope += (low - analyzer->bassEnvelope) * (1 - exp(-hop / coefficient));
+    double decay = low > analyzer->bassEnvelope ? analyzer->bassAttackDecay : analyzer->bassReleaseDecay;
+    analyzer->bassEnvelope += (low - analyzer->bassEnvelope) * decay;
     if (--analyzer->levelCountdown <= 0) {
         analyzer->levelCountdown = kLevelEveryHops;
         float db = decibels(analyzer->bassEnvelope);

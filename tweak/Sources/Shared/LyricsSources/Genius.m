@@ -9,6 +9,7 @@
 // has nothing for any track. Cloudflare in front of Genius turns some user agents away; the system's
 // own gets through.
 #import "Core/SGCore.h"
+#import "Core/SGEntities.h"
 #import "LyricsSources.h"
 
 // The string the script hands JSON.parse, its JavaScript escapes undone: a JSON string.
@@ -26,28 +27,6 @@ static NSString *scriptString(NSString *js) {
         from = i + 1;
     }
     return nil;
-}
-
-static NSString *decodedEntities(NSString *text) {
-    static NSRegularExpression *entity;
-    static NSDictionary<NSString *, NSString *> *named;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        entity = [NSRegularExpression regularExpressionWithPattern:@"&(#[0-9]+|#[xX][0-9a-fA-F]+|[a-z]+);" options:0 error:nil];
-        named = @{@"amp": @"&", @"lt": @"<", @"gt": @">", @"quot": @"\"", @"apos": @"'", @"nbsp": @" "};
-    });
-    NSMutableString *out = [text mutableCopy];
-    for (NSTextCheckingResult *match in [entity matchesInString:text options:0 range:NSMakeRange(0, text.length)].reverseObjectEnumerator) {
-        NSString *name = [text substringWithRange:[match rangeAtIndex:1]];
-        NSString *with = named[name];
-        if ([name hasPrefix:@"#"]) {
-            BOOL hex = name.length > 1 && ([name characterAtIndex:1] == 'x' || [name characterAtIndex:1] == 'X');
-            UTF32Char code = (UTF32Char)strtoul([name substringFromIndex:hex ? 2 : 1].UTF8String, NULL, hex ? 16 : 10);
-            with = code ? [[NSString alloc] initWithBytes:&code length:4 encoding:NSUTF32LittleEndianStringEncoding] : nil;
-        }
-        if (with) [out replaceCharactersInRange:match.range withString:with];
-    }
-    return out;
 }
 
 NSArray<NSString *> *SGGeniusEmbedRows(NSString *js) {
@@ -76,7 +55,7 @@ NSArray<NSString *> *SGGeniusEmbedRows(NSString *js) {
     lyrics = [[lyrics componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet] componentsJoinedByString:@""];
     lyrics = [breaks stringByReplacingMatchesInString:lyrics options:0 range:NSMakeRange(0, lyrics.length) withTemplate:@"\n"];
     lyrics = [tags stringByReplacingMatchesInString:lyrics options:0 range:NSMakeRange(0, lyrics.length) withTemplate:@""];
-    lyrics = decodedEntities(lyrics);
+    lyrics = SGDecodedEntities(lyrics);
 
     // [Chorus] and the like name the part, they are not sung; one empty row stands for any gap.
     NSMutableArray<NSString *> *rows = [NSMutableArray array];
@@ -98,18 +77,18 @@ SGLyricsAsk SGGeniusAsk = ^(SGLyricsQuery *query, void (^done)(SGLyricsResult *r
     SGLyricsGetJSON(SGLyricsURL(SGGeniusSearchURL, SGGeniusSearchQuery(query.title, query.artist)), nil, ^(id root) {
         NSNumber *song = SGGeniusSongIn([root isKindOfClass:NSDictionary.class] ? root[@"response"] : nil, query.title, query.artist);
         if (!song) {
-            SGLog(@"genius: no song for %@ by %@", query.title, query.artist);
+            SGLog(@"genius: no song for %@", SGLyricsLogName(query));
             done(nil);
             return;
         }
         NSURL *embed = [NSURL URLWithString:[NSString stringWithFormat:@"https://genius.com/songs/%@/embed.js", song]];
         SGLyricsGetTextThen(embed, ^id(NSString *js) { return SGGeniusEmbedRows(js); }, ^(NSArray<NSString *> *rows) {
             if (!rows) {
-                SGLog(@"genius: %@ by %@ is song %@, no lines in its embed", query.title, query.artist, song);
+                SGLog(@"genius: %@ is song %@, no lines in its embed", SGLyricsLogName(query), song);
                 done(nil);
                 return;
             }
-            SGLog(@"genius: %@ by %@ is song %@, %lu untimed lines", query.title, query.artist, song, (unsigned long)rows.count);
+            SGLog(@"genius: %@ is song %@, %lu untimed lines", SGLyricsLogName(query), song, (unsigned long)rows.count);
             done(SGLyricsPlainResult(rows));
         });
     });

@@ -4,6 +4,7 @@
 #import "SGSponsorBlockOverlay.h"
 #import "SGSponsorBlock.h"
 #import "SGSponsorBlockSkipper.h"
+#import "SGSponsorBlockContribute.h"
 #import "Core/SGCore.h"
 
 static const CGFloat kMinTrackHeight = 2.0;
@@ -33,6 +34,7 @@ enum {
 @property (nonatomic) NSArray<SGSponsorBlockSegment *> *cachedRawSegments;
 @property (nonatomic) BOOL needsRebuild;
 @property (nonatomic) BOOL didScanSubviews;
+@property (nonatomic) NSUInteger lastScannedSubviewCount;
 @property (nonatomic) BOOL usedRenderedTrack;
 @property (nonatomic) BOOL lastHighlighted;
 @property (nonatomic) BOOL pendingPostLayout;
@@ -107,6 +109,10 @@ enum {
         bar.endRatio = endRatio;
         UIColor *catColor = SGSponsorBlockCategoryColor(seg.category);
         bar.backgroundColor = [catColor colorWithAlphaComponent:0.65];
+        if (seg.draft) {
+            bar.layer.borderWidth = 1;
+            bar.layer.borderColor = UIColor.whiteColor.CGColor;
+        }
         bar.userInteractionEnabled = NO;
         [self layoutSegmentBar:bar trackWidth:trackWidth trackHeight:trackHeight];
         [self addSubview:bar];
@@ -146,7 +152,14 @@ static NSHashTable<UIView *> *s_trackedSliders = nil;
         return;
     }
     [s_trackedSliders addObject:slider];
+    // Off, there is nothing to look for: the switch's own change ran refreshAll, which took every container
+    // off, and turning it on again finds this slider in the table.
+    if (!SGFlag(SGKeySponsorBlockEnabled, NO)) return;
     [self updateSlider:slider animateHeightChange:NO];
+}
+
++ (void)sliderLaidOut:(UIView *)slider {
+    if (SGFlag(SGKeySponsorBlockEnabled, NO)) [self updateSlider:slider animateHeightChange:NO];
 }
 
 + (void)refreshAll {
@@ -173,13 +186,12 @@ static BOOL isFiniteRect(CGRect r) {
 
 static BOOL isVisualElementView(UIView *view) {
     if (!view) return NO;
-    NSString *name = NSStringFromClass(view.class);
-    return [name isEqualToString:@"_UISlideriOSVisualElement"] ||
-           [name isEqualToString:@"_UISliderFluidVisualElement"];
+    return SGClassIs(view.class, @"_UISlideriOSVisualElement") ||
+           SGClassIs(view.class, @"_UISliderFluidVisualElement");
 }
 
 static BOOL isFluidSlider(UIView *visualElement) {
-    if (visualElement && [NSStringFromClass(visualElement.class) isEqualToString:@"_UISliderFluidVisualElement"]) {
+    if (visualElement && SGClassIs(visualElement.class, @"_UISliderFluidVisualElement")) {
         return YES;
     }
     // iOS 26+ UISlider keeps _UISlideriOSVisualElement for Liquid Glass fluid tracks.
@@ -188,9 +200,8 @@ static BOOL isFluidSlider(UIView *visualElement) {
 
 static BOOL isThumbClass(Class cls) {
     if (!cls) return NO;
-    NSString *name = NSStringFromClass(cls);
-    return [name isEqualToString:@"_UISliderThumbView"] ||
-           [name isEqualToString:@"UISliderThumbView"];
+    return SGClassIs(cls, @"_UISliderThumbView") ||
+           SGClassIs(cls, @"UISliderThumbView");
 }
 
 static BOOL isThumbLayer(CALayer *layer) {
@@ -227,9 +238,13 @@ static BOOL isDirectRenderedLayer(CALayer *layer) {
     if (layer.compositingFilter != nil || layer.filters.count > 0 || layer.backgroundFilters.count > 0) {
         return YES;
     }
-    Class backdropCls = NSClassFromString(@"CABackdropLayer");
+    static Class backdropCls, portalCls;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        backdropCls = NSClassFromString(@"CABackdropLayer");
+        portalCls = NSClassFromString(@"CAPortalLayer");
+    });
     if (backdropCls && [layer isKindOfClass:backdropCls]) return YES;
-    Class portalCls = NSClassFromString(@"CAPortalLayer");
     if (portalCls && [layer isKindOfClass:portalCls]) return YES;
     return NO;
 }
@@ -852,7 +867,9 @@ static UIView *overlayAnchor(UIView *slider, UIView *bufferingView, UIView *visu
     double duration = skipper.episodeDuration;
     NSArray<SGSponsorBlockSegment *> *segments = skipper.currentSegments;
 
-    if (!episodeID.length || !isfinite(duration) || duration <= 0 || !segments.count) {
+    NSArray<SGSponsorBlockDraft *> *drafts = SGFlag(SGKeySponsorBlockContribute, NO) ? SGSponsorBlockDrafts(episodeID) : @[];
+
+    if (!episodeID.length || !isfinite(duration) || duration <= 0 || (!segments.count && !drafts.count)) {
         if (container) [container removeFromSuperview];
         return;
     }
@@ -865,6 +882,7 @@ static UIView *overlayAnchor(UIView *slider, UIView *bufferingView, UIView *visu
     UIView *bufferingView = prevBufferingView;
     UIView *visualElement = prevVisualElement;
     if (!container || !prevDidScan ||
+        (!bufferingView && container.lastScannedSubviewCount != slider.subviews.count) ||
         (bufferingView && bufferingView.superview != slider) ||
         (visualElement && visualElement.superview != slider)) {
         bufferingView = nil;
@@ -880,7 +898,8 @@ static UIView *overlayAnchor(UIView *slider, UIView *bufferingView, UIView *visu
         if (container) {
             container.cachedTrackView = bufferingView;
             container.cachedVisualElement = visualElement;
-            container.didScanSubviews = (visualElement != nil && bufferingView != nil);
+            container.didScanSubviews = (visualElement != nil);
+            container.lastScannedSubviewCount = slider.subviews.count;
             // If the anchor views changed, the cached track frame belongs to the old layout.
             if (bufferingView != prevBufferingView || visualElement != prevVisualElement) {
                 container.hasCachedTrackFrame = NO;
@@ -966,6 +985,16 @@ static UIView *overlayAnchor(UIView *slider, UIView *bufferingView, UIView *visu
             if (SGSponsorBlockCategoryBehavior(seg.category) == SGSponsorBlockBehaviorOff) continue;
             [visible addObject:seg];
         }
+        // The drafts, whatever their category is set to do. An end not marked yet shows the start alone.
+        for (SGSponsorBlockDraft *draft in drafts) {
+            if (draft.start < 0 || [draft.action isEqualToString:@"full"]) continue;
+            SGSponsorBlockSegment *mark = [SGSponsorBlockSegment new];
+            mark.start = draft.start;
+            mark.end = draft.end > draft.start ? draft.end : draft.start + duration * 0.005;
+            mark.category = draft.category;
+            mark.draft = YES;
+            [visible addObject:mark];
+        }
 
         if (!visible.count) {
             if (container) [container removeFromSuperview];
@@ -978,13 +1007,14 @@ static UIView *overlayAnchor(UIView *slider, UIView *bufferingView, UIView *visu
             container.backgroundColor = [UIColor clearColor];
             container.cachedTrackView = bufferingView;
             container.cachedVisualElement = visualElement;
-            container.didScanSubviews = (visualElement != nil && bufferingView != nil);
+            container.didScanSubviews = (visualElement != nil);
             UIView *anchor = overlayAnchor(slider, bufferingView, visualElement);
             if (anchor) {
                 [slider insertSubview:container aboveSubview:anchor];
             } else {
                 [slider addSubview:container];
             }
+            container.lastScannedSubviewCount = slider.subviews.count;
         }
         container.cachedRawSegments = segments;
         [container rebuildWithSegments:visible duration:duration episodeID:episodeID trackFrame:trackFrame];

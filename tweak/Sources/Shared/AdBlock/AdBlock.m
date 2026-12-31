@@ -110,14 +110,21 @@ static unsigned switchesNow(void) {
          | (SGHidden(SGKeyHideUpsells) ? kUpsells : 0);
 }
 
+// Asked for every flag Spotify reads: a set lookup each, not a pass over the lists.
 static NSNumber *forcedValue(NSString *key, unsigned on) {
+    static NSSet<NSString *> *ads, *upsells;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        ads = [NSSet setWithObjects:adFlags count:sizeof(adFlags) / sizeof(adFlags[0])];
+        upsells = [NSSet setWithObjects:upsellFlags count:sizeof(upsellFlags) / sizeof(upsellFlags[0])];
+    });
     if (on & kAds) {
-        if (listed(key, adFlags, sizeof(adFlags) / sizeof(adFlags[0]))) return @NO;
+        if ([ads containsObject:key]) return @NO;
         NSNumber *value = adValues()[key];
         if (value) return value;
     }
     if ((on & kVideos) && [key isEqualToString:@"ios-feature-search.video_carousel_section_enabled"]) return @NO;
-    return (on & kUpsells) && listed(key, upsellFlags, sizeof(upsellFlags) / sizeof(upsellFlags[0])) ? @NO : nil;
+    return (on & kUpsells) && [upsells containsObject:key] ? @NO : nil;
 }
 
 NSNumber *SGAdBlockForcedFlag(NSString *key) {
@@ -208,18 +215,34 @@ void SGAdBlockSawOne(NSString *label) {
     }
 }
 
+void SGAdBlockAddCounts(NSString *label, NSUInteger seen, NSUInteger stopped) {
+    if (!seen && !stopped) return;
+    @synchronized (kCounts) {
+        NSMutableDictionary<NSString *, NSNumber *> *counts = countsLocked();
+        if (seen) {
+            NSString *key = checkedKey(label);
+            counts[key] = @(counts[key].unsignedIntegerValue + seen);
+        }
+        if (stopped) {
+            counts[label] = @(counts[label].unsignedIntegerValue + stopped);
+        }
+        sg_unsaved = YES;
+        saveLocked(NO);
+    }
+}
+
 NSUInteger SGAdBlockChecked(NSString *label) {
     @synchronized (kCounts) {
         return countsChecks(label) ? countsLocked()[checkedKey(label)].unsignedIntegerValue : NSNotFound;
     }
 }
 
-// Spotify leaving the screen writes what was counted since the last write.
 __attribute__((constructor)) static void saveChecksOnLeaving(void) {
-    [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationWillResignActiveNotification object:nil queue:nil
-                                                usingBlock:^(NSNotification *note) {
-        @synchronized (kCounts) { saveLocked(YES); }
-    }];
+    for (NSNotificationName name in @[UIApplicationWillResignActiveNotification, SGWillRestartNotification]) {
+        [NSNotificationCenter.defaultCenter addObserverForName:name object:nil queue:nil usingBlock:^(NSNotification *note) {
+            @synchronized (kCounts) { saveLocked(YES); }
+        }];
+    }
 }
 
 NSArray<NSString *> *SGAdBlockLabels(void) {

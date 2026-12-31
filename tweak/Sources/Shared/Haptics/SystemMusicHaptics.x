@@ -3,7 +3,7 @@
 // MusicHapticsSupported (plist/liquid-glass.plist) and names the recording in its now playing info. Spotify
 // names none, so the mod adds one to Spotify's info (Shared/Player/NowPlayingExtras.h), exactly one:
 //
-//   1. The track's ISRC, from Spotify's own metadata (SGHapticTrack.h), asked with the headers of Spotify's
+//   1. The track's ISRC, from Spotify's own metadata (SpotifyISRC.m), asked with the headers of Spotify's
 //      own spclient requests. No search by name: a live take or a remaster has a name of the same song.
 //   2. Apple Music's song for that ISRC, asked of its catalog by ISRC and taken only when it is the same
 //      length within 2 s and has a haptic track. Its catalog id goes under MediaPlayer's iTunes Store
@@ -39,71 +39,17 @@
 #import <objc/message.h>
 #import "Core/SGCore.h"
 #import "Shared/AnimatedArtwork/AnimatedArtwork.h"
-#import "Shared/Lyrics/Lyrics.h"
 #import "Shared/Player/NowPlayingExtras.h"
 #import "Shared/Player/PlayerState.h"
 #import "Haptics.h"
 #import "SGHapticTrack.h"
 
-static NSString *const kExtendedMetadata = @"https://spclient.wg.spotify.com/extended-metadata/v0/extended-metadata";
-// A request that got no answer is sent this many times in all, this far apart.
+// A request to Spotify that got no answer is sent this many times in all.
 static const NSUInteger kSpotifyTries = 3;
-static const NSTimeInterval kSpotifyRetryAfter = 4;
-static const NSUInteger kKeptISRCs = 100;
 // How long a track may stay Checking, and how long Ready waits for iOS to report the song playing, before the
 // mod's own plays again.
 static const NSTimeInterval kCheckingFor = 10;
 static const NSTimeInterval kReadyGrace = 3;
-
-#pragma mark - Spotify's ISRC
-
-// By track URI; NSNull for a track Spotify answered for with no ISRC.
-static NSCache<NSString *, id> *sg_isrcs;
-
-// `done` gets the ISRC, or nil, on the main queue. The headers are read again for every try: a refused one
-// may have expired, and Spotify's next request of its own brings a fresh one. They are never logged.
-static void askSpotify(NSString *uri, NSUInteger triesLeft, void (^done)(NSString *isrc)) {
-    SGSpclientHeaders(^(NSDictionary<NSString *, NSString *> *headers) {
-        NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:kExtendedMetadata]];
-        request.HTTPMethod = @"POST";
-        [headers enumerateKeysAndObjectsUsingBlock:^(NSString *name, NSString *value, BOOL *stop) {
-            [request setValue:value forHTTPHeaderField:name];
-        }];
-        [request setValue:@"application/x-protobuf" forHTTPHeaderField:@"Content-Type"];
-        [request setValue:@"application/x-protobuf" forHTTPHeaderField:@"Accept"];
-        request.HTTPBody = SGHapticTrackRequest(uri);
-        [[NSURLSession.sharedSession dataTaskWithRequest:request completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
-            NSInteger status = [response isKindOfClass:NSHTTPURLResponse.class] ? ((NSHTTPURLResponse *)response).statusCode : 0;
-            BOOL answered = NO;
-            NSString *isrc = status == 200 ? SGHapticISRCInReply(data, uri, &answered) : nil;
-            dispatch_async(dispatch_get_main_queue(), ^{
-                if (answered) {
-                    [sg_isrcs setObject:isrc ?: (id)NSNull.null forKey:uri];
-                    done(isrc);
-                    return;
-                }
-                SGLog(@"isrc: Spotify's metadata for %@ not answered (%ld, %@), %lu tries left", uri, (long)status,
-                      error.localizedDescription, (unsigned long)triesLeft - 1);
-                if (triesLeft <= 1) {
-                    done(nil);
-                    return;
-                }
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kSpotifyRetryAfter * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                    askSpotify(uri, triesLeft - 1, done);
-                });
-            });
-        }] resume];
-    });
-}
-
-void SGSpotifyISRC(NSString *uri, NSUInteger tries, void (^done)(NSString *isrc)) {
-    id kept = [sg_isrcs objectForKey:uri];
-    if (kept) {
-        done(kept == NSNull.null ? nil : kept);
-        return;
-    }
-    askSpotify(uri, MAX(tries, 1), done);
-}
 
 #pragma mark - iOS
 
@@ -155,10 +101,12 @@ API_AVAILABLE(ios(18.0))
     id _observer;
     NSString *_observedCode;
     BOOL _observedActive;
-    BOOL _graceOver;   // Ready for kReadyGrace with no report that iOS plays the song
+    BOOL _graceOver;   // Ready for kReadyGrace: from here only iOS's report that it plays the song counts
 }
 
 - (void)playerStateDidChange:(SPTPlayerState *)state {
+    // Turning In the Background off followed the track once more, to Waiting with nothing named.
+    if (!SGMusicHapticsInBackground()) return;
     [self follow:state again:NO];
 }
 
@@ -175,8 +123,10 @@ API_AVAILABLE(ios(18.0))
         });
     } else if (phase == SGNativeReady) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kReadyGrace * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            if (revision != self->_revision || self->_phase != SGNativeReady || [self iOSPlays]) return;
+            if (revision != self->_revision || self->_phase != SGNativeReady) return;
+            // With iOS playing too, or the mod's own would stay silent if iOS stopped later in the song.
             self->_graceOver = YES;
+            if ([self iOSPlays]) return;
             SGLog(@"music haptics: iOS has not reported %@ playing in %.0f s, the mod's own plays", self->_track, kReadyGrace);
             [self showStatus];
         });
@@ -303,35 +253,43 @@ API_AVAILABLE(ios(18.0))
 
 @end
 
+// Set up the first time In the Background is on, at launch or later; its per-track work stops while it is off.
+static SGNativeMusicHaptics *sg_native API_AVAILABLE(ios(18.0));
+
+API_AVAILABLE(ios(18.0))
+static BOOL startWatching(void) {
+    if (sg_native) return NO;
+    SGNativeMusicHaptics *native = sg_native = [SGNativeMusicHaptics new];
+    SGAddPlayerStateObserver(native);
+    NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+    void (^changed)(NSNotification *) = ^(NSNotification *note) { [native systemChanged]; };
+    // iOS's own may come from any thread: heard there and handed to main without waiting (AGENTS.md).
+    void (^changedFromAnywhere)(NSNotification *) = ^(NSNotification *note) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [native systemChanged]; });
+    };
+    [center addObserverForName:MAMusicHapticsManagerActiveStatusDidChangeNotification object:nil queue:nil usingBlock:changedFromAnywhere];
+    // Not in the SDK's headers, though MediaAccessibility exports it: posted as the switch in Accessibility moves.
+    void *enabledName = dlsym(RTLD_DEFAULT, "MAMusicHapticsEnabledStatusDidChangeNotification");
+    id name = enabledName ? (__bridge id)*(void **)enabledName : nil;
+    if ([name isKindOfClass:NSString.class]) [center addObserverForName:name object:nil queue:nil usingBlock:changedFromAnywhere];
+    [center addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:changed];
+    dispatch_async(dispatch_get_main_queue(), ^{ [native systemChanged]; });
+    return YES;
+}
+
 %ctor {
     // MusicHaptics.x's constructor moves it too, but may run after this one.
     SGMigrateMusicHaptics();
-    sg_isrcs = [NSCache new];
-    sg_isrcs.countLimit = kKeptISRCs;
     if (@available(iOS 18.0, *)) {
-        static SGNativeMusicHaptics *native;
-        native = [SGNativeMusicHaptics new];
-        SGAddPlayerStateObserver(native);
-        NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
-        void (^changed)(NSNotification *) = ^(NSNotification *note) { [native systemChanged]; };
-        // iOS's own may come from any thread: heard there and handed to main without waiting (AGENTS.md).
-        void (^changedFromAnywhere)(NSNotification *) = ^(NSNotification *note) {
-            dispatch_async(dispatch_get_main_queue(), ^{ [native systemChanged]; });
-        };
-        [center addObserverForName:MAMusicHapticsManagerActiveStatusDidChangeNotification object:nil queue:nil usingBlock:changedFromAnywhere];
-        // Not in the SDK's headers, though MediaAccessibility exports it: posted as the switch in Accessibility moves.
-        void *enabledName = dlsym(RTLD_DEFAULT, "MAMusicHapticsEnabledStatusDidChangeNotification");
-        id name = enabledName ? (__bridge id)*(void **)enabledName : nil;
-        if ([name isKindOfClass:NSString.class]) [center addObserverForName:name object:nil queue:nil usingBlock:changedFromAnywhere];
-        [center addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:changed];
         // Only In the Background's own flip: Music Haptics' would take iOS's identifier off for nothing.
         __block BOOL background = SGMusicHapticsInBackground();
-        [center addObserverForName:SGMusicHapticsSwitchesChangedNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
+        if (background) startWatching();
+        // posted on main: HapticsSettings.m posts it from the Vibrations page's switches, whose actions UIKit runs on main.
+        [NSNotificationCenter.defaultCenter addObserverForName:SGMusicHapticsSwitchesChangedNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
             if (SGMusicHapticsInBackground() == background) return;
             background = !background;
-            [native follow:SGPlayerState() again:YES];
+            if (!startWatching()) [sg_native follow:SGPlayerState() again:YES];
         }];
-        dispatch_async(dispatch_get_main_queue(), ^{ [native systemChanged]; });
     } else {
         SGSetMusicHapticsStatus(@"Needs iOS 18");
     }

@@ -29,7 +29,7 @@ void SGRDJQueueDrawNextSet(UIView *page, UIView *edit, BOOL visible, BOOL enable
     if (!button) {
         button = [UIButton buttonWithType:UIButtonTypeSystem];
         button.accessibilityIdentifier = @"vitrine-dj-new-segment";
-        button.accessibilityLabel = @"Next DJ Set";
+        button.accessibilityLabel = SGL(@"Next DJ Set");
         button.titleLabel.adjustsFontForContentSizeCategory = YES;
         [button addAction:[UIAction actionWithHandler:^(__kindof UIAction *action) {
             SGDJQueueNextSetTapped();
@@ -37,10 +37,6 @@ void SGRDJQueueDrawNextSet(UIView *page, UIView *edit, BOOL visible, BOOL enable
         objc_setAssociatedObject(page, &kButtonKey, button, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
     BOOL legacy = SGUseLegacyGlass();
-    // Keep the action on the queue page in both looks. The native Encore
-    // header stack owns its own hit-testing/layout; it is not our button's host.
-    // The glass stays inside the button and does not change its hit area.
-    UIView *container = page;
     UILabel *label = editLabel(edit);
     CGFloat fontSize = label ? label.font.pointSize : ([edit isKindOfClass:UIButton.class] && ((UIButton *)edit).titleLabel.font.pointSize > 0
         ? ((UIButton *)edit).titleLabel.font.pointSize : [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote].pointSize);
@@ -63,7 +59,7 @@ void SGRDJQueueDrawNextSet(UIView *page, UIView *edit, BOOL visible, BOOL enable
             return result;
         };
         button.configuration = config;
-        button.accessibilityHint = requestMode ? @"Ask DJ for a new set using a neutral suggestion" : @"Skip to the next DJ segment";
+        button.accessibilityHint = requestMode ? SGL(@"Ask DJ for a new set using a neutral suggestion") : SGL(@"Skip to the next DJ segment");
         objc_setAssociatedObject(button, &kConfigKey, signature, OBJC_ASSOCIATION_COPY_NONATOMIC);
     }
     if (button.enabled != enabled) button.enabled = enabled;
@@ -81,10 +77,10 @@ void SGRDJQueueDrawNextSet(UIView *page, UIView *edit, BOOL visible, BOOL enable
     button.titleLabel.adjustsFontSizeToFitWidth = YES;
     button.titleLabel.minimumScaleFactor = 0.8;
     CGRect frame = CGRectMake(leading - width - 8, CGRectGetMidY(editFrame) - kButtonHeight / 2, width, kButtonHeight);
-    CGRect localFrame = [page convertRect:frame toView:container];
-    if (button.superview != container) [container addSubview:button];
-    if (!CGRectEqualToRect(button.frame, localFrame)) button.frame = localFrame;
-    if (container.subviews.lastObject != button) [container bringSubviewToFront:button];
+    // On the queue page in both looks, not in Spotify's Encore header stack, which owns its own layout.
+    if (button.superview != page) [page addSubview:button];
+    if (!CGRectEqualToRect(button.frame, frame)) button.frame = frame;
+    if (page.subviews.lastObject != button) [page bringSubviewToFront:button];
     button.alpha = 1;
     button.userInteractionEnabled = YES;
     if (legacy) SGRGlassCapsuleInside(button, &kGlassKey, CGSizeMake(width, kCapsuleHeight), NO);

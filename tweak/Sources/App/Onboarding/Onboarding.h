@@ -4,7 +4,7 @@
 // for podcast episodes, pointers to what people miss in Mod Settings (Split Tabs, Lyrics, AirPods gestures
 // and the Live Activity), and a line on holding Home for Mod Settings. The look and the ad switches are read
 // at launch, so a changed pick ends the welcome in a restart. After an update instead, a What's new sheet
-// lists what the version brought. The Mod page offers both again.
+// lists what the version brought. The About page offers both again.
 #import <UIKit/UIKit.h>
 
 #define SGKeyOnboardingSeen @"spotifyglass.onboarding.seen"
@@ -30,9 +30,9 @@ BOOL SGWhatsNewShowing(void);
 // first and whose flag table it reads. Likely ones ran cleanly in a short test. Neither gets the install
 // warning, and About notes "likely works" after the second. A new version goes in one list, and the warning's
 // text and About follow.
-#define SGSpotifyMadeFor @"9.1.78"
-#define SGSpotifySupportedVersions @[SGSpotifyMadeFor, @"9.1.88", @"9.1.90"]
-#define SGSpotifyLikelyWorksVersions @[@"9.2.0", @"9.2.2", @"9.2.4"]
+#define SGSpotifyMadeFor @"9.2.10"
+#define SGSpotifySupportedVersions @[SGSpotifyMadeFor, @"9.1.90"]
+#define SGSpotifyLikelyWorksVersions @[@"9.2.0", @"9.2.2", @"9.2.4", @"9.2.6"]
 @class SGModRow;
 // SGEeveeSpotifyInjected() is Shared/Lyrics/Lyrics.h's.
 NSString *SGSpotifyVersion(void);

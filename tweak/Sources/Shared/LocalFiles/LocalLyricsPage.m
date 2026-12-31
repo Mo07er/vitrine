@@ -1,6 +1,6 @@
-// Imported LRC files, on the Lyrics page beside the sources: the files kept (a swipe deletes one), Import
-// for current track…, which links the file to the local file playing, and Import LRC…, matched by title
-// and artist. Both open Files and copy the file in.
+// Imported lyrics, on the Lyrics page beside the sources: the .lrc and .ttml files kept (a swipe deletes one),
+// Import for current track…, which links the file to the song playing, a local file or Spotify's, and Import
+// lyrics…, matched by title and artist. Both open Files and copy the file in.
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import "Core/SGCore.h"
 #import "Settings/SGPage.h"
@@ -15,45 +15,61 @@ typedef NS_ENUM(NSInteger, SGLRCImportRow) {
     SGLRCImportRowCount,
 };
 
-static void showAlert(UIViewController *owner, NSString *title, NSString *message) {
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:title message:message preferredStyle:UIAlertControllerStyleAlert];
-    [alert addAction:[UIAlertAction actionWithTitle:SGL(@"OK") style:UIAlertActionStyleCancel handler:nil]];
-    [owner presentViewController:alert animated:YES completion:nil];
-}
-
-// The local file playing, nil for anything else.
-static NSString *playingLocalFile(void) {
+// A local file, or a song of Spotify's by its spotify:track: URI; nil for a podcast or nothing playing.
+static NSString *playingTrack(void) {
     NSString *uri = SGURIString(SGPlayerState().track.URI);
-    return SGLocalFileIs(uri) ? uri : nil;
+    return SGLocalFileIs(uri) || [uri hasPrefix:@"spotify:track:"] ? uri : nil;
 }
 
-@interface SGImportedLRCFilesPage : SGPage <UIDocumentPickerDelegate>
+static NSString *titleOf(NSString *uri) {
+    NSString *local = SGLocalFileInfo(uri)[@"title"];
+    if ([local isKindOfClass:NSString.class] && local.length) return local;
+    NSString *title = SGPlayerState().track.trackTitle;
+    return [title isKindOfClass:NSString.class] && title.length ? title : nil;
+}
+
+@interface SGImportedLRCFilesPage : SGPage <UIDocumentPickerDelegate, SGPlayerStateObserver>
 @end
 
 @implementation SGImportedLRCFilesPage {
     NSArray<NSString *> *_files;
     UIView *_footer;
-    // The local file playing when Files opened for Import for current track, nil for Import LRC….
-    NSString *_linkTo;
+    // The song playing when Files opened for Import for current track, nil for Import lyrics…, and its title.
+    NSString *_linkTo, *_linkTitle;
+    NSString *_playing;   // the song Import for current track names
 }
 
 - (instancetype)init {
     if (!(self = [super initWithStyle:UITableViewStyleInsetGrouped])) return nil;
-    self.title = SGL(@"Imported LRC files");
+    self.title = SGL(@"Imported lyrics");
     return self;
+}
+
+static NSString *importInfo(void) {
+    return SGL(@"Import for current track links an .lrc or .ttml file to the song playing, whatever its tags say, "
+                      "and its lyrics come before every source's and Spotify's own. "
+                      "Import lyrics… keeps a file for any track whose title and artist match its [ti:] and [ar:] tags, "
+                      "a TTML file's musicName and artists, or its name as \"Artist - Title\"; a TTML file whose "
+                      "spotifyId names a track is that track's. Swipe left on a file to delete it.");
 }
 
 - (void)viewDidLoad {
     [super viewDidLoad];
-    _footer = SGNote(@"Import for current track links the file to the local file playing, whatever its tags say. "
-                      "Import LRC… keeps a file for any track whose title and artist match its [ti:] and [ar:] tags, "
-                      "or its name as \"Artist - Title\". Swipe left on a file to delete it.");
+    _footer = SGNote(@"Import for current track comes before every source. Swipe left on a file to delete it.");
     self.tableView.tableFooterView = _footer;
+    SGAddPlayerStateObserver(self);
+}
+
+- (void)playerStateDidChange:(SPTPlayerState *)state {
+    NSString *uri = playingTrack();
+    if (uri == _playing || [uri isEqualToString:_playing] || !self.viewIfLoaded.window) return;
+    _playing = uri;
+    [self.tableView reloadSections:[NSIndexSet indexSetWithIndex:1] withRowAnimation:UITableViewRowAnimationNone];
 }
 
 - (void)viewWillLayoutSubviews {
     [super viewWillLayoutSubviews];
-    SGFitNote(self.tableView, _footer, 16, 24);
+    SGFitNote(self.tableView, _footer, 8, 24);
 }
 
 - (void)viewDidLayoutSubviews {
@@ -64,6 +80,7 @@ static NSString *playingLocalFile(void) {
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
     _files = SGImportedLRCFiles();
+    _playing = playingTrack();
     [self.tableView reloadData];
 }
 
@@ -95,14 +112,15 @@ static NSString *playingLocalFile(void) {
     if (path.section == 1) {
         UITableViewCell *cell = SGDequeueCell(table, @"import");
         if (path.row == SGLRCImportByName) {
-            SGFillCell(cell, SGL(@"Import LRC…"), SGL(@"Matched by title and artist"), nil, @"square.and.arrow.down");
+            SGFillActionCell(cell, SGL(@"Import lyrics…"), SGL(@"Matched by title and artist"), NO);
+            cell.accessoryView = SGWithInfoText(nil, SGL(@"Imported lyrics"), importInfo());
         } else {
-            NSString *uri = playingLocalFile();
-            NSString *title = SGLocalFileInfo(uri)[@"title"] ?: SGL(@"The local file playing");
-            SGFillCell(cell, SGL(@"Import for current track…"), uri ? title : SGL(@"Start playing a local track first"),
-                       uri ? nil : SGGrey(), @"music.note");
+            NSString *uri = playingTrack();
+            NSString *title = titleOf(uri) ?: SGL(@"The song playing");
+            SGFillCell(cell, SGL(@"Import for current track…"), uri ? title : SGL(@"Start playing a song first"),
+                       uri ? SGAccentMark() : SGGrey(), nil);
         }
-        BOOL enabled = path.row == SGLRCImportByName || playingLocalFile();
+        BOOL enabled = path.row == SGLRCImportByName || playingTrack();
         cell.selectionStyle = enabled ? UITableViewCellSelectionStyleDefault : UITableViewCellSelectionStyleNone;
         cell.accessibilityTraits = enabled ? UIAccessibilityTraitButton : UIAccessibilityTraitButton | UIAccessibilityTraitNotEnabled;
         return cell;
@@ -117,15 +135,17 @@ static NSString *playingLocalFile(void) {
 }
 
 - (BOOL)tableView:(UITableView *)table shouldHighlightRowAtIndexPath:(NSIndexPath *)path {
-    return path.section == 1 && (path.row == SGLRCImportByName || playingLocalFile());
+    return path.section == 1 && (path.row == SGLRCImportByName || playingTrack());
 }
 
 - (void)tableView:(UITableView *)table didSelectRowAtIndexPath:(NSIndexPath *)path {
     [table deselectRowAtIndexPath:path animated:YES];
     if (path.section != 1) return;
-    _linkTo = path.row == SGLRCImportForTrack ? playingLocalFile() : nil;
+    _linkTo = path.row == SGLRCImportForTrack ? playingTrack() : nil;
+    _linkTitle = _linkTo ? titleOf(_linkTo) : nil;
     if (path.row == SGLRCImportForTrack && !_linkTo) return;
-    // .lrc is nobody's registered type, so Files offers any file and the name is checked after.
+    // Neither .lrc nor .ttml is a type the system registers on iOS 16, and a TTML may come typed as XML or as
+    // nothing, so Files offers any file (every one conforms to data) and the name is checked after.
     UIDocumentPickerViewController *picker = [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:@[UTTypeData] asCopy:YES];
     picker.delegate = self;
     [self presentViewController:picker animated:YES completion:nil];
@@ -138,7 +158,7 @@ static NSString *playingLocalFile(void) {
         handler:^(UIContextualAction *action, UIView *view, void (^done)(BOOL)) {
             BOOL deleted = SGDeleteImportedLRC(name);
             if (deleted) [self reloadFiles];
-            else showAlert(self, SGL(@"Could not delete the file"), nil);
+            else SGShowNotice(self, SGL(@"Could Not Delete the File"), SGL(@"Try again, or delete it in the Files app, in Spotify's folder."));
             done(deleted);
         }];
     delete.image = [UIImage systemImageNamed:@"trash"];
@@ -153,21 +173,20 @@ static NSString *playingLocalFile(void) {
 - (void)documentPicker:(UIDocumentPickerViewController *)picker didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
     NSURL *url = urls.firstObject;
     if (!url) return;
-    if (![url.pathExtension.lowercaseString isEqualToString:@"lrc"]) {
-        showAlert(self, SGL(@"Not an LRC file"), SGL(@"Pick a file whose name ends in .lrc."));
+    if (![@[@"lrc", @"ttml"] containsObject:url.pathExtension.lowercaseString]) {
+        SGShowNotice(self, SGL(@"Not a Lyrics File"), SGL(@"Pick a file whose name ends in .lrc or .ttml."));
         return;
     }
     NSError *error = nil;
     NSString *name = SGImportLRC(url, _linkTo, &error);
     if (!name) {
-        showAlert(self, SGL(@"Could not import the file"), error.localizedDescription);
+        SGShowNotice(self, SGL(@"Could Not Import the File"), SGL(error.localizedDescription));
         return;
     }
     [self reloadFiles];
-    if (_linkTo) {
-        NSString *title = SGLocalFileInfo(_linkTo)[@"title"];
-        showAlert(self, SGL(@"Lyrics linked"), title ? [NSString stringWithFormat:SGL(@"%@ now gives the lyrics for \"%@\"."), name, title]
-                                                     : [NSString stringWithFormat:SGL(@"%@ now gives the lyrics for this local file."), name]);
+    if (_linkTo && [SGImportedLyricsLinkFor(_linkTo) isEqualToString:name]) {
+        SGShowToast(SGL(@"Lyrics linked"), _linkTitle ? [NSString stringWithFormat:SGL(@"%@ now gives the lyrics for \"%@\"."), name, _linkTitle]
+                                                : [NSString stringWithFormat:SGL(@"%@ now gives the lyrics for this song."), name]);
     }
 }
 

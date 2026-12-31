@@ -35,10 +35,17 @@ NSDictionary<NSString *, id> *SGLocalFileTags(NSString *uri);
 
 // The user's edit of a local file, nil when there is none. Safe from any thread.
 NSDictionary<NSString *, id> *SGLocalFileEditFor(NSString *uri);
+// Every edit by URI. Each store replaces the table with another object and none changes it in place, so a
+// result worked out from one table stays right while the same table is handed out. Safe from any thread.
+NSDictionary<NSString *, NSDictionary *> *SGLocalFileEditsTable(void);
+BOOL SGHasLocalFileEdits(void);
 // Stores the names (an empty or missing one, or one the file already has, falls back to the file's
-// own) and a new cover when `cover` is set; `keepCover` NO drops the stored one. The file's own names
-// with no cover remove the edit. Main thread.
-void SGLocalFileSaveEdit(NSString *uri, NSDictionary<NSString *, NSString *> *names, UIImage *cover, BOOL keepCover);
+// own) and a new cover, made by SGLocalFileCoverData, when `cover` is set; `keepCover` NO drops the stored one. The file's own names
+// with no cover remove the edit. NO when the new cover could not be written, and nothing is stored then. Main thread.
+BOOL SGLocalFileSaveEdit(NSString *uri, NSDictionary<NSString *, NSString *> *names, NSData *cover, BOOL keepCover);
+// A picture as a cover is stored, a JPEG no larger than the player needs; nil when it cannot be made. It reads and
+// scales a picture of any size: off the main thread.
+NSData *SGLocalFileCoverData(UIImage *image);
 // Where the stored covers are, and the one an edit names; nil when it names none.
 NSString *SGLocalFileCoversDirectory(void);
 NSString *SGLocalFileCoverPath(NSDictionary<NSString *, id> *edit);
@@ -50,7 +57,6 @@ NSString *SGLocalFileCoverInURL(NSString *url);
 // Posted on the main thread after an edit is stored or forgotten, object the URI.
 extern NSNotificationName const SGLocalFileEditsDidChangeNotification;
 
-// EditInfoMenu.x: the editor for a local file, presented over `presenter`.
 void SGLocalFilePresentEditor(UIViewController *presenter, NSString *uri);
 
 // LocalCover.m: the file's own cover for a local track whose player shows Spotify's placeholder, from the

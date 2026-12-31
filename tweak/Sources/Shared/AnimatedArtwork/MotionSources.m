@@ -4,10 +4,12 @@
 //
 // A track whose metadata names no Canvas has it asked of Spotify's Canvas service, the way Spotify's own
 // player is told of one, as the signed-in app (SGSpclientHeaders).
+#import "Core/SGLRU.h"
 #import "Core/SGCore.h"
 #import "Settings/SGModPage.h"
 #import "Settings/SGSourcesPage.h"
 #import "Shared/Lyrics/Lyrics.h"
+#import "Shared/SpotifyMetadata/SpotifyMetadata.h"
 #import "AnimatedArtwork.h"
 #import "SGMotionClip.h"
 
@@ -44,12 +46,25 @@ NSURL *SGMotionCanvasIn(NSDictionary *metadata) {
 
 // What the service answered for each track this launch, its Canvas's address or NSNull for none, and the
 // askers waiting on an answer in flight. A request that failed is not kept, so the next walk asks again.
-static NSMutableDictionary<NSString *, id> *sg_answers;
+static SGLRU<NSString *, id> *sg_answers;   // past kKeptAnswers the least recently used goes
 static NSMutableDictionary<NSString *, NSMutableArray *> *sg_asking;
+static const NSUInteger kKeptAnswers = 100;
 
-static void canvasFromService(NSString *uri, void (^done)(NSURL *canvas)) {
+// The service leaves out a song it gives no Canvas for and says no more. Spotify's metadata has a status for each song,
+// so the first few without one are asked there too, for the log a user sends (issue #325).
+static void logWhyNone(NSString *uri) {
+    static NSUInteger asked;
+    if (asked++ >= 3) return;
+    SGSpotifyMetadata(SGMetadataRequest(@[uri], @[@(SGMetadataCanvas)]), ^(NSData *data, NSInteger status, NSError *error) {
+        NSInteger song = status == 200 ? SGMetadataStatus(data) : 0;
+        NSString *meaning = song == 200 ? @"it has a Canvas" : song == 404 ? @"none for this song" : song == 451 ? @"withheld for legal reasons" : @"not known";
+        SGLog(@"motion: Spotify's metadata for the song without a Canvas: request %ld, song %ld, %@", (long)status, (long)song, meaning);
+    });
+}
+
+void SGMotionServiceCanvas(NSString *uri, void (^done)(NSURL *canvas)) {
     // Songs only: a local file, an episode or an ad has no Canvas to ask for.
-    id answer = [uri hasPrefix:@"spotify:track:"] ? sg_answers[uri] : NSNull.null;
+    id answer = [uri hasPrefix:@"spotify:track:"] ? [sg_answers objectForKey:uri] : NSNull.null;
     if (answer) {
         done([answer isKindOfClass:NSString.class] ? [NSURL URLWithString:answer] : nil);
         return;
@@ -58,7 +73,8 @@ static void canvasFromService(NSString *uri, void (^done)(NSURL *canvas)) {
         [sg_asking[uri] addObject:[done copy]];
         return;
     }
-    // Asked only with the headers already seen: the walk does not wait for Spotify's first request.
+    // Asked only with the headers already seen: the walk does not wait for Spotify's first request, and
+    // SGMotionFollower asks again once it is there.
     __block NSDictionary<NSString *, NSString *> *headers = nil;
     __block BOOL waited = NO;
     SGSpclientHeaders(^(NSDictionary<NSString *, NSString *> *seen) {
@@ -67,10 +83,13 @@ static void canvasFromService(NSString *uri, void (^done)(NSURL *canvas)) {
     waited = YES;
     NSData *body = SGMotionCanvasAsk(uri);
     if (!headers || !body) {
+        SGLog(@"motion: Canvas service not asked yet, Spotify has sent no request");
         done(nil);
         return;
     }
-    if (!sg_answers) sg_answers = [NSMutableDictionary dictionary];
+    if (!sg_answers) {
+        sg_answers = [[SGLRU alloc] initWithLimit:kKeptAnswers];
+    }
     if (!sg_asking) sg_asking = [NSMutableDictionary dictionary];
     sg_asking[uri] = [NSMutableArray arrayWithObject:[done copy]];
     NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:@"https://spclient.wg.spotify.com/canvaz-cache/v0/canvases"]];
@@ -87,15 +106,16 @@ static void canvasFromService(NSString *uri, void (^done)(NSURL *canvas)) {
         dispatch_async(dispatch_get_main_queue(), ^{
             static NSUInteger logged;
             if (logged++ < 5 || status != 200) SGLog(@"motion: Canvas service for %@: %ld, %@", uri, (long)status, address ? @"a video" : @"none");
-            if (status == 200) sg_answers[uri] = address ?: (id)NSNull.null;
+            if (status == 200) [sg_answers setObject:address ?: (id)NSNull.null forKey:uri];
             NSArray *waiting = sg_asking[uri];
             [sg_asking removeObjectForKey:uri];
+            if (status == 200 && !address) logWhyNone(uri);
             for (void (^waiter)(NSURL *) in waiting) waiter(address ? [NSURL URLWithString:address] : nil);
         });
     }] resume];
 }
 
-void SGMotionClipFor(NSString *uri, NSURL *canvas, NSString *artist, NSString *album, SGMotionShape shape, CGFloat pixels,
+void SGMotionClipFor(NSString *uri, NSURL *canvas, NSString *artist, NSString *album, SGMotionShape shape, CGFloat pixels, BOOL ahead,
                      void (^done)(NSURL *file, NSString *source)) {
     NSArray<NSString *> *order = SGMotionSourceOrder();
     // The walk holds itself until it ends, when it lets go.
@@ -115,13 +135,15 @@ void SGMotionClipFor(NSString *uri, NSURL *canvas, NSString *artist, NSString *a
             else ask(index + 1);
         };
         if ([source isEqualToString:kCanvas]) {
-            if (canvas) SGMotionFile(canvas, next);
-            else canvasFromService(uri, ^(NSURL *found) {
-                if (found) SGMotionFile(found, next);
+            // Ahead, a Canvas that was not downloaded is still the song's: the next source is not asked in its place.
+            void (^got)(NSURL *) = ahead ? ^(NSURL *file) { finish(file, source); } : next;
+            if (canvas) SGMotionFile(canvas, ahead, got);
+            else SGMotionServiceCanvas(uri, ^(NSURL *found) {
+                if (found) SGMotionFile(found, ahead, got);
                 else next(nil);
             });
         } else {
-            SGMotionAlbumCover(artist, album, shape, pixels, next);
+            SGMotionAlbumCover(uri, artist, album, shape, pixels, ahead, next);
         }
     };
     ask = step;

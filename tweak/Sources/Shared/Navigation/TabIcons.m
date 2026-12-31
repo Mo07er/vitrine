@@ -38,14 +38,11 @@ static id privateAssetManager(void) {
     return mgr;
 }
 
-UIImage *SGSymbolImage(NSString *name) {
+UIImage *SGSymbolImageWithConfig(NSString *name, UIImageSymbolConfiguration *config) {
     if (!name.length) return nil;
-    static UIImageSymbolConfiguration *config;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        config = [UIImageSymbolConfiguration configurationWithPointSize:19 weight:UIImageSymbolWeightSemibold];
-    });
-    UIImage *image = [UIImage systemImageNamed:name withConfiguration:config];
+    UIImage *image = config
+        ? [UIImage systemImageNamed:name withConfiguration:config]
+        : [UIImage systemImageNamed:name];
     if (image) return image;
 
     SEL privateSel = NSSelectorFromString(@"_systemImageNamed:withConfiguration:allowPrivate:");
@@ -59,9 +56,18 @@ UIImage *SGSymbolImage(NSString *name) {
         @synchronized (assetMgr) {
             image = ((UIImage *(*)(id, SEL, NSString *))objc_msgSend)(assetMgr, @selector(imageNamed:), name);
         }
-        if (image) image = [image imageByApplyingSymbolConfiguration:config] ?: image;
+        if (image && config) image = [image imageByApplyingSymbolConfiguration:config] ?: image;
     }
     return image;
+}
+
+UIImage *SGSymbolImage(NSString *name) {
+    static UIImageSymbolConfiguration *config;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        config = [UIImageSymbolConfiguration configurationWithPointSize:19 weight:UIImageSymbolWeightSemibold];
+    });
+    return SGSymbolImageWithConfig(name, config);
 }
 
 NSString *SGTabIconSymbolName(UIView *icon) {
@@ -149,6 +155,7 @@ NSArray<NSString *> *SGCommonTabGlyphs(void) {
 }
 
 static NSArray<NSString *> *curatedPrivateSymbols(void) {
+    // symbol: SGLoadSymbolNames keeps those UIKit draws
     return @[
         @"music.note.square.stack.fill", @"music.note.square.stack",
         @"apple.podcasts.square.stack.fill", @"apple.podcasts.square.stack",
@@ -165,6 +172,7 @@ static NSArray<NSString *> *curatedPrivateSymbols(void) {
 
 NSArray<NSString *> *SGCommonTabSymbols(void) {
     NSMutableArray<NSString *> *kept = [NSMutableArray array];
+    // symbol: kept only where UIKit draws it
     for (NSString *name in @[@"house.fill", @"magnifyingglass", @"books.vertical.fill", @"heart.fill", @"music.note.list",
                              @"square.stack.fill", @"square.stack", @"music.note.square.stack.fill", @"music.note.square.stack",
                              @"square.grid.2x2.fill", @"square.grid.2x2", @"play.circle.fill",

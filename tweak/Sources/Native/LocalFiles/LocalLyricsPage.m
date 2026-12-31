@@ -23,9 +23,11 @@ static const CGFloat kCurrentScale = 1.06, kOtherAlpha = 0.5;
     UIStackView *_stack;
     NSTimer *_timer;
     NSString *_uri;
+    NSUInteger _load;   // counts the loads: only the last one's lines are shown
     NSArray<SGKaraokeLine *> *_lines;
     NSArray<UILabel *> *_labels;
     BOOL _timed;
+    BOOL _visible;
     NSInteger _current;
 }
 
@@ -46,7 +48,14 @@ static UILabel *label(UIFontTextStyle style, UIFontWeight weight, CGFloat size, 
     self.modalPresentationStyle = UIModalPresentationFullScreen;
     self.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
     _current = -1;
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(appDidEnterBackground) name:UIApplicationDidEnterBackgroundNotification object:nil];
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(appWillEnterForeground) name:UIApplicationWillEnterForegroundNotification object:nil];
     return self;
+}
+
+- (void)dealloc {
+    [NSNotificationCenter.defaultCenter removeObserver:self];
+    [_timer invalidate];
 }
 
 - (UIStatusBarStyle)preferredStatusBarStyle {
@@ -62,7 +71,7 @@ static UILabel *label(UIFontTextStyle style, UIFontWeight weight, CGFloat size, 
     [_close setImage:[UIImage systemImageNamed:@"xmark" withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:17 weight:UIImageSymbolWeightSemibold]]
             forState:UIControlStateNormal];
     _close.tintColor = UIColor.whiteColor;
-    _close.accessibilityLabel = @"Close";
+    _close.accessibilityLabel = SGL(@"Close");
     _close.translatesAutoresizingMaskIntoConstraints = NO;
     [_close addTarget:self action:@selector(dismiss) forControlEvents:UIControlEventTouchUpInside];
 
@@ -119,20 +128,41 @@ static UILabel *label(UIFontTextStyle style, UIFontWeight weight, CGFloat size, 
     _scroll.contentInset = UIEdgeInsetsMake(24, 0, half, 0);
 }
 
-- (void)viewWillAppear:(BOOL)animated {
-    [super viewWillAppear:animated];
-    [self tick];
+- (void)startTimer {
     [_timer invalidate];
     __weak typeof(self) weakSelf = self;
     _timer = [NSTimer timerWithTimeInterval:kTick repeats:YES block:^(NSTimer *timer) { [weakSelf tick]; }];
+    _timer.tolerance = kTick / 10;
     // Common modes, so the line still moves on while the lines are dragged.
     [NSRunLoop.mainRunLoop addTimer:_timer forMode:NSRunLoopCommonModes];
 }
 
-- (void)viewDidDisappear:(BOOL)animated {
-    [super viewDidDisappear:animated];
+- (void)stopTimer {
     [_timer invalidate];
     _timer = nil;
+}
+
+- (void)appDidEnterBackground {
+    [self stopTimer];
+}
+
+- (void)appWillEnterForeground {
+    if (!_visible) return;
+    [self tick];
+    [self startTimer];
+}
+
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    _visible = YES;
+    [self tick];
+    if (UIApplication.sharedApplication.applicationState != UIApplicationStateBackground) [self startTimer];
+}
+
+- (void)viewDidDisappear:(BOOL)animated {
+    [super viewDidDisappear:animated];
+    _visible = NO;
+    [self stopTimer];
 }
 
 - (void)dismiss {
@@ -141,22 +171,26 @@ static UILabel *label(UIFontTextStyle style, UIFontWeight weight, CGFloat size, 
 
 #pragma mark - the lines
 
+// `uri` is nil once nothing plays, and the page is empty.
 - (void)load:(SPTPlayerState *)state uri:(NSString *)uri {
+    NSUInteger load = ++_load;
     _uri = uri;
     _lines = nil;
+    _timed = NO;
     _current = -1;
     for (UIView *line in _stack.arrangedSubviews) [line removeFromSuperview];
     _labels = @[];
     NSString *title = state.track.trackTitle, *artist = state.track.artistName;
     _title.text = title;
     _artist.text = artist;
-    _status.text = @"Loading lyrics…";
-    _status.hidden = NO;
+    _status.text = SGL(@"Loading lyrics…");
+    _status.hidden = !uri;
+    if (!uri) return;
     // The file is read off the main thread the first time; after that it is kept.
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         SGLyricsResult *lyrics = SGImportedLRCFor(uri, title, artist);
         dispatch_async(dispatch_get_main_queue(), ^{
-            if ([uri isEqualToString:self->_uri]) [self show:lyrics];
+            if (load == self->_load) [self show:lyrics];
         });
     });
 }
@@ -165,7 +199,7 @@ static UILabel *label(UIFontTextStyle style, UIFontWeight weight, CGFloat size, 
     _lines = lyrics.karaokeLines;
     _timed = SGKaraokeLinesTiming(_lines) != SGKaraokeTimingNone;
     if (!_lines.count) {
-        _status.text = SGImportedLRCLinkedTo(_uri) ? @"This LRC file has no lines to show." : @"No imported lyrics for this track.";
+        _status.text = SGL(SGImportedLRCLinkedTo(_uri) ? @"This lyrics file has no lines to show." : @"No imported lyrics for this track.");
         return;
     }
     _status.hidden = YES;
@@ -209,9 +243,11 @@ static UILabel *label(UIFontTextStyle style, UIFontWeight weight, CGFloat size, 
 }
 
 - (void)tick {
+    // Music plays on in the background, where nobody sees the lines; the first tick back catches up.
+    if (UIApplication.sharedApplication.applicationState == UIApplicationStateBackground) return;
     SPTPlayerState *state = SGPlayerState();
     NSString *uri = SGURIString(state.track.URI);
-    if (uri && ![uri isEqualToString:_uri]) [self load:state uri:uri];
+    if (uri != _uri && ![uri isEqualToString:_uri]) [self load:state uri:uri];
     if (!_timed || !_labels.count) return;
     NSInteger ms = (NSInteger)((state.isPaused ? state.positionAsOfTimestamp : state.position) * 1000) - SGKaraokeDelayMs();
     NSInteger current = SGKaraokeLeadLine(_lines, ms);

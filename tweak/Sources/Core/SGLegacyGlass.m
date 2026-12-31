@@ -61,10 +61,6 @@ static NSArray *SGBackdropFiltersOf(CGFloat blur, BOOL saturate) {
     return filters;
 }
 
-static NSArray *SGBackdropFilters(CGFloat blur) {
-    return SGBackdropFiltersOf(blur, YES);
-}
-
 static CALayer *SGMakeBackdropLayer(id<CALayerDelegate> delegate) {
     CALayer *layer = [[NSClassFromString(@"CABackdropLayer") alloc] init];
     if (!layer) return nil;
@@ -72,7 +68,7 @@ static CALayer *SGMakeBackdropLayer(id<CALayerDelegate> delegate) {
     if ([layer respondsToSelector:setScale]) ((void (*)(id, SEL, double))objc_msgSend)(layer, setScale, 1.0);
     layer.rasterizationScale = 1.0;
     layer.delegate = delegate;
-    NSArray *filters = SGBackdropFilters(2.0);
+    NSArray *filters = SGBackdropFiltersOf(2.0, YES);
     if (filters.count) layer.filters = filters;
     return layer;
 }
@@ -620,7 +616,7 @@ void SGLegacyGlassSpecular(CALayer *host, CGRect bounds, CGFloat radius) {
 static const CFTimeInterval kResizeBurst = 0.05, kSettle = 0.1;
 
 @implementation SGLegacyGlassView {
-    CALayer *_backdropLayer;
+    CALayer *_backdropLayer, *_solidLayer;
     CAGradientLayer *_backdropOuterGuard;
     BOOL _backdropGuardLeft, _backdropGuardRight;
     SGNoActionsDelegate *_backdropDelegate;
@@ -642,12 +638,33 @@ static const CFTimeInterval kResizeBurst = 0.05, kSettle = 0.1;
     _backdropDelegate = [SGNoActionsDelegate new];
     _backdropLayer = SGMakeBackdropLayer(_backdropDelegate);
     if (_backdropLayer) [self.layer addSublayer:_backdropLayer];
+    _solidLayer = [CALayer layer];
+    _solidLayer.delegate = _backdropDelegate;
+    _solidLayer.backgroundColor = [UIColor colorWithRed:44 / 255.0 green:44 / 255.0 blue:46 / 255.0 alpha:1].CGColor;   // systemGray5, dark
+    [self.layer addSublayer:_solidLayer];
+    [self readTransparency];
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(readTransparency)
+                                               name:UIAccessibilityReduceTransparencyStatusDidChangeNotification object:nil];
 
     _contentView = [[UIView alloc] initWithFrame:self.bounds];
     _contentView.backgroundColor = UIColor.clearColor;
     _contentView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     [self addSubview:_contentView];
     return self;
+}
+
+// Under Reduce Transparency the pane is a solid plate, as the system makes its own glass. A lens is not: it lies over
+// what it shows (the tab bar's bubble, a held thumb, a menu's row), and every lens is clear or draws its own rim.
+- (void)readTransparency {
+    BOOL solid = UIAccessibilityIsReduceTransparencyEnabled() && !_clear && !_rimless;
+    _solidLayer.hidden = !solid;
+    _backdropLayer.hidden = solid;
+}
+
+- (void)setRimless:(BOOL)rimless {
+    if (_rimless == rimless) return;
+    _rimless = rimless;
+    [self readTransparency];
 }
 
 - (void)setCornerRadius:(CGFloat)cornerRadius {
@@ -669,6 +686,7 @@ static const CFTimeInterval kResizeBurst = 0.05, kSettle = 0.1;
     if (clear) _blurRadius = 1.2;
     NSArray *filters = SGBackdropFiltersOf(_blurRadius, !clear);
     _backdropLayer.filters = filters.count ? filters : nil;
+    [self readTransparency];
 }
 
 - (void)setLateralRefraction:(BOOL)lateralRefraction {
@@ -804,6 +822,7 @@ static const CFTimeInterval kResizeBurst = 0.05, kSettle = 0.1;
 - (void)layoutSubviews {
     [super layoutSubviews];
     CGSize size = self.bounds.size;
+    _solidLayer.frame = self.bounds;
     if (_backdropLayer.mask == _backdropOuterGuard) {
         [CATransaction begin];
         [CATransaction setDisableActions:YES];

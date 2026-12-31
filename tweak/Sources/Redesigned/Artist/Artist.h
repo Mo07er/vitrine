@@ -13,21 +13,19 @@
 //     ArtistSections.x  the sections the Music list carries that are not the artist's music: its videos, and
 //                       the Artist pick, the Release Countdown and About when asked
 //     ArtistFollow.x    whether the artist is followed, from Spotify's collection, for Follow's glyph
-//     ArtistLogo.m      an artist's own logo, picked from the photo library
 //     ArtistSettings.m  the Artists page of Mod Settings: the switches below
 //
-// Every hook installs only while Redesigned UI is on (SGRedesignedUI); the native look's do not then.
 // Threading: main thread only.
 #import <UIKit/UIKit.h>
 
 // Apple Music's logo in place of the artist's name (ArtistHeader.x); on until switched off.
 #define SGRKeyArtistLogo @"spotifyglass.redesign.artist.logo"
-// What the redesign takes off the page, on until switched off: the videos in the Music list (ArtistSections.x)
+// What the redesign takes off the page until its switch, which shows the part, is on: the videos in the Music list (ArtistSections.x)
 // and the Music / Video / Merch strip (ArtistField.x).
 #define SGRKeyArtistHideVideos @"spotifyglass.redesign.artist.hide.videos"
 #define SGRKeyArtistHideTabs @"spotifyglass.redesign.artist.hide.tabs"
-// And off until switched on, as the native look's hides are: the Artist pick, the Release Countdown and About
-// sections of the Music list (ArtistSections.x).
+// And what stays until its switch is off: the Artist pick, the Release Countdown and About sections of the Music
+// list (ArtistSections.x).
 #define SGRKeyArtistHidePick @"spotifyglass.redesign.artist.hide.pick"
 #define SGRKeyArtistHideCountdown @"spotifyglass.redesign.artist.hide.countdown"
 #define SGRKeyArtistHideAbout @"spotifyglass.redesign.artist.hide.about"
@@ -47,6 +45,9 @@ void SGRArtistSetArtwork(UIView *view, UIImage *image);
 // the answer; NO until then. The first call subscribes for the page's lifetime, and `changed` runs on the
 // main thread whenever the answer changes.
 BOOL SGRArtistFollowing(UIView *page, NSString *moreIdentifier, BOOL *following, void (^changed)(void));
+// ArtistFollow.x. The same for an artist named outright (Search's top result), subscribed for as long as `owner` lives
+// or until it is asked about another.
+BOOL SGRFollowingArtist(UIView *owner, NSURL *artist, BOOL *following, void (^changed)(void));
 
 // The artist the page is for (spotify:artist:<id>), from its controller or the header's ⋯ identifier; nil until known.
 NSURL *SGRArtistURI(UIView *page, NSString *moreIdentifier);
@@ -55,18 +56,6 @@ BOOL SGRArtistPlaying(UIView *page, NSString *moreIdentifier);
 // ArtistFollow.x. The page's artist id (the base-62 part of its spotify:artist: URI), nil when it has none or one
 // that is not letters and digits.
 NSString *SGRArtistID(UIView *page, NSString *moreIdentifier);
-
-// ArtistLogo.m. The artist's own logo, a picture the user picks, kept as Application Support/Vitrine/Logos/<artist id>.png.
-// ArtistHeader.x shows it in place of Apple Music's logo and the name, and offers the pick and the removal on a long
-// press of the name. The load and the pick's `done` run their blocks on the main thread; `done` not at all when
-// the pick could not be read or written.
-BOOL SGRArtistHasLogo(NSString *artistID);
-void SGRArtistLoadLogo(NSString *artistID, void (^done)(UIImage *logo));
-void SGRArtistPickLogo(NSString *artistID, void (^done)(void));
-void SGRArtistRemoveLogo(NSString *artistID);
-// Whether the own logo is shown in white (its shape kept, its colors not), a choice kept per artist and dropped with the logo.
-BOOL SGRArtistLogoIsWhite(NSString *artistID);
-void SGRArtistSetLogoWhite(NSString *artistID, BOOL white);
 
 // ArtistAbout.x: the About card in `cell` on glass, its gray and its Follow button's ring gone. Cheap on a cell that
 // is not About's.

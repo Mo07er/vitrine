@@ -1,6 +1,6 @@
-// Reading Spotify's download and add-to buttons, and the glyph drawn for the download.
 #import <objc/runtime.h>
 #import "Core/SGCore.h"
+#import "Settings/SGMotion.h"
 #import "SGRDownload.h"
 #import "SGRTokens.h"
 
@@ -11,11 +11,9 @@ static NSString *const kIdentifierPrefix = @"DownloadButton.Granular.";
 static NSString *const kPlainIdentifier = @"Components.UI.DownloadButton";
 
 static UIView *identifiedIn(UIView *source, NSString *prefix) {
-    __block UIView *found = nil;
-    SGForEachView(source, ^(UIView *v) {
-        if (!found && [v.accessibilityIdentifier hasPrefix:prefix]) found = v;
+    return SGFirstView(source, ^BOOL(UIView *v) {
+        return [v.accessibilityIdentifier hasPrefix:prefix];
     });
-    return found;
 }
 
 // The Encore object behind the button: the target of the button's own action (-performAction).
@@ -57,14 +55,14 @@ BOOL SGRReadDownload(UIView *source, SGRDownloadState *state, CGFloat *progress)
     // it does while waiting. A value outside the cases leaves the arrow.
     __block UIView *button = nil;
     __block BOOL plain = NO;
-    if (source) SGForEachView(source, ^(UIView *v) {
-        if (button) return;
+    if (source) SGFirstView(source, ^BOOL(UIView *v) {
         NSString *identifier = v.accessibilityIdentifier;
         if ([identifier hasPrefix:kIdentifierPrefix]) button = v;
         else if ([identifier hasPrefix:kPlainIdentifier]) {
             button = v;
             plain = YES;
         }
+        return button != nil;
     });
     if (!button) return NO;
     SGRDownloadState said = SGRDownloadNone;
@@ -207,7 +205,20 @@ static UIColor *tintFor(SGRDownloadState state) {
     _stop = [CAShapeLayer layer];
     [_ring.layer addSublayer:_stop];
     [self sgr_paint];
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(sgr_powerChanged) name:NSProcessInfoPowerStateDidChangeNotification object:nil];
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(sgr_powerChanged) name:SGMotionChangedNotification object:nil];
     return self;
+}
+
+- (void)dealloc {
+    [NSNotificationCenter.defaultCenter removeObserver:self];
+}
+
+// The power state is reported off the main thread.
+- (void)sgr_powerChanged {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (self.window && self->_showsState && self->_state == SGRDownloadWaiting) [self sgr_setProgress:-1 animated:NO];
+    });
 }
 
 - (void)sgr_paint {
@@ -252,14 +263,16 @@ static UIColor *tintFor(SGRDownloadState state) {
     if (self.window && _showsState && _state == SGRDownloadWaiting) [self sgr_setProgress:-1 animated:NO];
 }
 
-// The ring: a known fraction fills it from the top; none turns a short arc round and round.
+// The ring: a known fraction fills it from the top; none turns a short arc round and round, which stands still in Low Power
+// Mode (Settings/SGMotion.h).
 - (void)sgr_setProgress:(CGFloat)progress animated:(BOOL)animated {
     BOOL turning = progress < 0;
     [CATransaction begin];
     if (turning) {
         [CATransaction setDisableActions:YES];
         _arc.strokeEnd = 0.28;
-        if (![_arc animationForKey:@"sgr.spin"]) {
+        if (SGLowPowerStills()) [_arc removeAnimationForKey:@"sgr.spin"];
+        else if (![_arc animationForKey:@"sgr.spin"]) {
             CABasicAnimation *spin = [CABasicAnimation animationWithKeyPath:@"transform.rotation.z"];
             spin.fromValue = @0;
             spin.toValue = @(2 * M_PI);

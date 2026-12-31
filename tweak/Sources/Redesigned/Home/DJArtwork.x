@@ -9,8 +9,8 @@
 #import "Home.h"
 
 static UIImage *SGRDJCover;
+static BOOL SGRDJDiskChecked, SGRDJDiskLoading;
 static NSHashTable<UIView *> *SGRDJHolders;
-static NSInteger const SGRDJCoverTag = 0x444a43;
 static char SGRDJOverlayKey;
 static char SGRDJRegisteredHolderKey;
 static NSString *SGRDJCoverPath(void) {
@@ -41,22 +41,30 @@ static void SGRDJLoad(void) {
         });
     }] resume];
 }
+static void SGRDJLoadFromDiskOrNetwork(void) {
+    if (SGRDJCover || SGRDJDiskLoading) return;
+    if (SGRDJDiskChecked) { SGRDJLoad(); return; }
+    SGRDJDiskLoading = YES;
+    NSString *path = SGRDJCoverPath();
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        UIImage *disk = [UIImage imageWithContentsOfFile:path];
+        if (disk) disk = [disk imageByPreparingForDisplay] ?: disk;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            SGRDJDiskLoading = NO;
+            SGRDJDiskChecked = YES;
+            if (disk && !SGRDJCover) {
+                SGRDJCover = disk;
+                for (UIView *holder in SGRDJHolders.allObjects) SGRDJDraw(holder);
+            } else if (!SGRDJCover) {
+                SGRDJLoad();
+            }
+        });
+    });
+}
 static void SGRDJDraw(UIView *holder) {
     UIView *row = SGDJArtworkEnclosingCard(holder);
     UIImageView *overlay = objc_getAssociatedObject(holder, &SGRDJOverlayKey);
-    BOOL confirmed = row && SGDJArtworkIsConfirmedCard(row);
-    BOOL retry = NO;
-    BOOL placeholderFallback = !confirmed && row && SGDJArtworkNeedsPlaceholder(row, holder, &retry);
-    if (retry) {
-        // Give Spotify's own artwork loader time to finish. A custom playlist
-        // named DJ keeps its normal image if one arrives during this interval.
-        __weak UIView *weakHolder = holder;
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.85 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            UIView *current = weakHolder;
-            if (current.window) SGRDJDraw(current);
-        });
-    }
-    if (!confirmed && !placeholderFallback) {
+    if (!row || !SGDJArtworkIsConfirmedCard(row)) {
         [overlay removeFromSuperview];
         // A reused Spotify cell must not retain the previous DJ overlay.
         if (overlay) objc_setAssociatedObject(holder, &SGRDJOverlayKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -68,15 +76,12 @@ static void SGRDJDraw(UIView *holder) {
         [SGRDJHolders addObject:holder];
         objc_setAssociatedObject(holder, &SGRDJRegisteredHolderKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
-    if (!SGRDJCover) SGRDJCover = [UIImage imageWithContentsOfFile:SGRDJCoverPath()];
     if (!SGRDJCover) {
-        SGRDJLoad();
-
+        SGRDJLoadFromDiskOrNetwork();
         return;
     }
     if (!overlay) {
         overlay = [UIImageView new];
-        overlay.tag = SGRDJCoverTag;
         overlay.accessibilityIdentifier = @"SGR.DJArtwork";
         overlay.userInteractionEnabled = NO;
         overlay.accessibilityElementsHidden = YES;
@@ -107,7 +112,7 @@ static void SGRDJDraw(UIView *holder) {
 %hook SGRDJCardImage
 - (void)didMoveToWindow {
     %orig;
-    SGRDJDraw((UIView *)self);
+    if (((UIView *)self).window) SGRDJDraw((UIView *)self);
 }
 - (void)layoutSubviews {
     %orig;

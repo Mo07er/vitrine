@@ -93,7 +93,7 @@ static void runNavbar(UIViewController *root, NSString *mode) {
         @{SGRNavbarID: @"Your Library", SGRNavbarTitle: @"Your Library"},
         @{SGRNavbarID: @"Create", SGRNavbarTitle: @"Create", SGRNavbarHidden: @YES},
     ]);
-    SGRSetNavbarSplit(@[@"Search"]);
+    SGRSetNavbarSplit(@[@{SGRNavbarID: @"Search", SGRNavbarTitle: @"Search"}]);
     UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:SGRNavbarSettingsPage()];
     nav.modalPresentationStyle = UIModalPresentationFullScreen;
     nav.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
@@ -207,7 +207,6 @@ static void runNavbar(UIViewController *root, NSString *mode) {
         [page.navigationItem.searchController.searchResultsUpdater updateSearchResultsForSearchController:page.navigationItem.searchController];
     });
     if ([mode isEqualToString:@"symbols"]) return;
-    // `pick`: a result tapped while the search is still up, as a finger would.
     if ([mode isEqualToString:@"pick"]) {
         after(7.0, ^{
             UITableViewController *page = topPage(root);

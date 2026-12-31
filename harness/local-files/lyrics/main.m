@@ -48,6 +48,16 @@ void SGLyricsPageLines(NSArray<SGKaraokeLine *> *lines, NSArray<NSNumber *> **st
     *texts = @[];
 }
 SPTPlayerTrack *SGKaraokeTrackFor(NSString *trackID) { return nil; }
+// What the imported files ask of the engine and the sources: nothing is playing by a Spotify id here, no source is
+// picked, and a track asked again has no engine to ask.
+NSString *SGLyricsTranslationLanguage(void) { return nil; }
+void SGKaraokeAskAgain(NSString *trackID) {}
+void SGLyricsRestoreKept(NSString *trackID, id kept) {}
+NSNotificationName const SGLyricsSourceChosenNotification = @"harness.sourceChosen";
+NSString *SGKaraokePlayingTrack(void) { return nil; }
+id SGLyricsKeptAnswer(NSString *trackID) { return nil; }
+SGLyricsQuery *SGLyricsQueryFor(NSString *trackID) { return [SGLyricsQuery new]; }
+void SGLyricsForgetChoice(NSString *trackID) {}
 NSInteger SGKaraokeDelayMs(void) { return [NSUserDefaults.standardUserDefaults integerForKey:SGKeyLyricsDelay]; }
 
 #pragma mark - the run
@@ -57,8 +67,16 @@ static void say(NSString *what) {
     fflush(stdout);
 }
 
+static int failures;
+
 static void check(BOOL ok, NSString *what) {
+    failures += !ok;
     say([NSString stringWithFormat:@"%@ %@", ok ? @"PASS" : @"FAIL", what]);
+}
+
+static void finish(void) {
+    say(failures ? [NSString stringWithFormat:@"%d failed", failures] : @"all passed");
+    exit(failures ? 1 : 0);
 }
 
 static void after(NSTimeInterval seconds, dispatch_block_t block) {
@@ -116,7 +134,7 @@ static NSArray<UILabel *> *labelsIn(UIView *view) {
             [player presentViewController:nav animated:NO completion:nil];
             after(1.5, ^{
                 say(@"SHOT settings");
-                after(1, ^{ exit(0); });
+                after(1, ^{ finish(); });
             });
         });
         return YES;
@@ -149,7 +167,7 @@ static NSArray<UILabel *> *labelsIn(UIView *view) {
                     check(labelsIn(page.view).count == 0, @"a track with no file shows no lines");
                     say(@"SHOT none");
                     [page dismissViewControllerAnimated:NO completion:nil];
-                    after(0.5, ^{ exit(0); });
+                    after(0.5, ^{ finish(); });
                 });
             });
         });

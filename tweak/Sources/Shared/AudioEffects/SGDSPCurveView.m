@@ -13,7 +13,6 @@ static const CGFloat kGutter = 22;          // the scale's numbers, right of the
 static const CGFloat kGrab = 28;            // how far above or below a handle a finger still takes it
 static const CGFloat kHandle = 11;          // a handle's diameter; the one being dragged grows
 
-// "25", "630", "1.6k", "16k".
 static NSString *bandName(double hz) {
     return hz < 1000 ? [NSString stringWithFormat:@"%g", hz] : [NSString stringWithFormat:@"%gk", hz / 1000];
 }
@@ -333,7 +332,7 @@ static NSString *signedNumber(double value, int decimals) {
 
 // The accent color is read each time the row shows, so a color picked since shows here too.
 - (void)paint {
-    UIColor *accent = SGGreen();
+    UIColor *accent = SGAccentMark();
     _curve.strokeColor = accent.CGColor;
     _fill.fillColor = [accent colorWithAlphaComponent:0.16].CGColor;
 }

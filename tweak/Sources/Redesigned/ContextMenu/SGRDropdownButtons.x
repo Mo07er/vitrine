@@ -52,7 +52,7 @@ static char kNativeDropdownOverlay, kNativeDropdownSuppressed;
 @end
 
 static BOOL eligible(UIButton *button) {
-    if (!SGRedesignedUI() || !SGBelowiOS26() || !button.menu || !button.window.windowScene) return NO;
+    if (!button.menu || !button.window.windowScene) return NO;
     if (!button.menu.children.count || !SGRDropdownDeferredMenuSupported(button.menu)) return NO;
     NSString *name = NSStringFromClass(button.class);
     if ([name hasPrefix:@"SGRMenu"] || [name hasPrefix:@"SGRDropdown"]) return NO;
@@ -98,10 +98,11 @@ static void updateNative(UIButton *button) {
     }
     if (button.isContextMenuInteractionEnabled) button.contextMenuInteractionEnabled = NO;
     if (overlay.superview != button) [button addSubview:overlay];
-    else [button bringSubviewToFront:overlay];
-    overlay.frame = button.bounds;
+    else if (button.subviews.lastObject != overlay) [button bringSubviewToFront:overlay];
+    if (!CGRectEqualToRect(overlay.frame, button.bounds)) overlay.frame = button.bounds;
     button.isAccessibilityElement = NO;
     overlay.accessibilityLabel = button.accessibilityLabel ?: @"Menu";
+    overlay.accessibilityValue = button.accessibilityValue;
     overlay.enabled = button.enabled;
 }
 

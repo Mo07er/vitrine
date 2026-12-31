@@ -5,8 +5,10 @@
 // is forced off while the switch is on and the Lock screen page's row shows it locked. iOS 26 only, as
 // the artwork is.
 #import <MediaPlayer/MediaPlayer.h>
+#import <stdatomic.h>
 #import "Core/SGCore.h"
 #import "AnimatedArtwork.h"
+#import "Shared/Lyrics/Lyrics.h"
 #import "Shared/Player/PlayerState.h"
 
 static NSString *const kLikeDislikeFlag = @"ios-feature-lockscreen.like_dislike_enabled";
@@ -15,6 +17,15 @@ static id sg_target;
 
 static BOOL starOn(void) {
     return SGHidden(SGKeyLockScreenStar) && SGLockScreenArtwork() != SGLockArtworkOff;
+}
+
+void SGLockScreenStarWillChange(void) {
+    SGRestartWillChange(SGKeyLockScreenStar, ^id { return @([SGFlagOverride(kLikeDislikeFlag) boolValue] && starOn()); });
+}
+
+// What arm() turns on: the star, and whether it is filled.
+static int starState(void) {
+    return (starOn() ? 1 : 0) | (SGLockArtworkShowsLyrics(SGLockScreenArtwork()) ? 2 : 0);
 }
 
 static MPRemoteCommandHandlerStatus tapped(void) {
@@ -27,13 +38,14 @@ static MPRemoteCommandHandlerStatus tapped(void) {
         SGLockArtwork back = (SGLockArtwork)SGInt(SGKeyLockScreenStarBack, SGLockArtworkOff);
         BOOL valid = back > SGLockArtworkOff && back <= SGLockArtworkMotionLyrics && SGLockArtworkShowsLyrics(back) != lyrics;
         SGSetInt(SGKeyLockScreenStarBack, choice);
+        SGKaraokeReaderWillChange();
         SGSetInt(SGKeyLockScreenArtwork, valid ? back : lyrics ? SGLockArtworkMotion : SGLockArtworkLyrics);
         SGLog(@"lock star: tapped, the lock screen takes %ld", (long)SGLockScreenArtwork());
     });
     return MPRemoteCommandHandlerStatusSuccess;
 }
 
-// Main thread, on every defaults write and player state: the command is touched only when the star's state
+// Main thread, on every player state and each change of starState(): the command is touched only when the star's state
 // changed, or when Spotify's lock screen policy turned it off under the star, which the log says.
 static void arm(void) {
     static BOOL lastOn, lastActive;
@@ -111,12 +123,15 @@ static void arm(void) {
         static SGLockScreenStar *observer;
         observer = [SGLockScreenStar new];
         SGAddPlayerStateObserver(observer);
-        // Heard on the writing thread and handed to main without waiting (AGENTS.md).
-        [NSNotificationCenter.defaultCenter addObserverForName:NSUserDefaultsDidChangeNotification object:nil queue:nil
-                                                    usingBlock:^(NSNotification *note) {
-            SGPrefsChanged();
+        // Heard on the writing thread, compared there, and handed to main without waiting only when the star's
+        // state moved (AGENTS.md).
+        static _Atomic int seen;
+        seen = starState();
+        SGObservePrefs(^{
+            int now = starState();
+            if (atomic_exchange(&seen, now) == now) return;
             dispatch_async(dispatch_get_main_queue(), ^{ arm(); });
-        }];
+        });
         SGLog(@"lock star: %@", atLaunch ? @"on, Spotify's like and dislike buttons forced off" : @"off");
     }
 }

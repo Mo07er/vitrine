@@ -24,7 +24,8 @@ typedef void (*SGPixieArtistPicker)(NSString *, NSString *, UIViewController *);
 static SGPixieArtistPicker artistPicker(void) {
     static SGPixieArtistPicker show;
     static dispatch_once_t once;
-    dispatch_once(&once, ^{ show = dlsym(RTLD_DEFAULT, "SAPShowArtistDownloads"); });
+    // Without Pixie's downloader there is no Pixie: a second failed lookup would search every image again (26 ms).
+    dispatch_once(&once, ^{ if (downloader()) show = dlsym(RTLD_DEFAULT, "SAPShowArtistDownloads"); });
     return show;
 }
 
@@ -73,7 +74,9 @@ void SGPixieDownloadTrack(NSString *uri, NSString *title) {
 void SGPixieReadTrackState(NSString *uri, NSTimeInterval timeout, void (^done)(SGPixieTrackState state)) {
     static SGPixieStateReader read;
     static dispatch_once_t once;
-    dispatch_once(&once, ^{ read = dlsym(RTLD_DEFAULT, "SAPReadTrackOfflineState"); });
+    dispatch_once(&once, ^{
+        if (downloader()) read = dlsym(RTLD_DEFAULT, "SAPReadTrackOfflineState");
+    });
     if (!read || !SGPixieCanDownloadTrack(uri)) {
         dispatch_async(dispatch_get_main_queue(), ^{ done(SGPixieTrackUnknown); });
         return;
@@ -93,4 +96,8 @@ void SGPixieReadTrackState(NSString *uri, NSTimeInterval timeout, void (^done)(S
         answer(code < 0 ? SGPixieTrackUnknown : code == 3 ? SGPixieTrackDownloaded
              : code >= 4 ? SGPixieTrackDownloading : SGPixieTrackNotDownloaded);
     });
+}
+
+BOOL SGPixieLoaded(void) {
+    return downloader() != NULL;
 }

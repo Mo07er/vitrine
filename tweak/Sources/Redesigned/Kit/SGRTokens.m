@@ -5,12 +5,23 @@
 
 const CGFloat SGRSideMargin = 16;
 const CGFloat SGRGrid = 8;
-const CGFloat SGRRadiusArtwork = 12;
+const CGFloat SGRRadiusArtwork = 10;
 const CGFloat SGRRadiusCard = 16;
 const CGFloat SGRRadiusCover = 8;
+const CGFloat SGRRadiusHeaderCover = 10;
 const CGFloat SGRRadiusThumb = 6;
 const CGFloat SGRGlassCircleSize = 44;
 const CGFloat SGRTitlePadding = 18;
+
+CGFloat SGRSquareCoverSide(CGFloat width) { return MIN(width - 136, 304); }
+CGFloat SGRSquareCoverTop(CGFloat width) { return (width - SGRSquareCoverSide(width)) / 2 > 112 ? 68 : 114; }
+CGFloat SGRSpotifyCoverSide(CGFloat width) { return MIN(width - 160, 287); }
+void SGRSquareCoverShadow(CALayer *layer) {
+    layer.shadowColor = UIColor.blackColor.CGColor;
+    layer.shadowOpacity = 0.45;
+    layer.shadowRadius = 10;
+    layer.shadowOffset = CGSizeMake(0, 4);
+}
 const CGFloat SGRActionHeight = 48;
 const CGFloat SGRActionSpacing = 12;
 const CGFloat SGRGlassSpacing = 16;
@@ -21,6 +32,9 @@ static const NSTimeInterval kLayoutDuration = 0.45, kPressDuration = 0.32;
 // The tab bar's minimize runs on every scroll, so it is quicker than the 0.3 to 0.4 s Apple gives a
 // repositioning spring.
 static const NSTimeInterval kBarDuration = 0.26;
+// The compact Apple Music-style bar's spring, matching physical Liquid Glass dynamics.
+static const NSTimeInterval kCompactBarDuration = 0.38;
+static const CGFloat kCompactBarDamping = 0.88;
 static const CGFloat kPressDamping = 0.62;
 // A response lands within the press feedback's budget, on a curve that is most of the way there at once.
 static const NSTimeInterval kRespondDuration = 0.2;
@@ -32,24 +46,49 @@ UIColor *SGRPrimary(void) {
 }
 
 UIColor *SGRSecondary(void) {
-    return [UIColor colorWithWhite:1 alpha:SGRIncreaseContrast() ? 0.80 : 0.65];
+    static UIColor *normal, *contrast;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        normal = [UIColor colorWithWhite:1 alpha:0.65];
+        contrast = [UIColor colorWithWhite:1 alpha:0.80];
+    });
+    return SGRIncreaseContrast() ? contrast : normal;
+}
+
+UIColor *SGRPageSecondary(void) {
+    static UIColor *normal;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ normal = [UIColor colorWithWhite:1 alpha:0.70]; });
+    return SGRIncreaseContrast() ? SGRSecondary() : normal;
 }
 
 UIColor *SGRTertiary(void) {
-    return [UIColor colorWithWhite:1 alpha:SGRIncreaseContrast() ? 0.60 : 0.40];
+    static UIColor *normal, *contrast;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        normal = [UIColor colorWithWhite:1 alpha:0.40];
+        contrast = [UIColor colorWithWhite:1 alpha:0.60];
+    });
+    return SGRIncreaseContrast() ? contrast : normal;
 }
 
 // Read per call: the accent is stored as it is picked, and the color row reads it the same way.
 UIColor *SGRAccent(void) {
-    return SGRAccentColor() ?: [UIColor colorWithRed:0x1E / 255.0 green:0xD7 / 255.0 blue:0x60 / 255.0 alpha:1];
+    static UIColor *fallback;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ fallback = [UIColor colorWithRed:0x1E / 255.0 green:0xD7 / 255.0 blue:0x60 / 255.0 alpha:1]; });
+    return SGRAccentColor() ?: fallback;
 }
 
 UIColor *SGRNeutralField(void) {
-    return [UIColor colorWithRed:0x12 / 255.0 green:0x12 / 255.0 blue:0x12 / 255.0 alpha:1];
+    static UIColor *color;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ color = [UIColor colorWithRed:0x12 / 255.0 green:0x12 / 255.0 blue:0x12 / 255.0 alpha:1]; });
+    return color;
 }
 
 UIColor *SGRSolidGlassFill(void) {
-    return [UIColor colorWithWhite:1 alpha:0.16];
+    return SGRGlassFilmColor();
 }
 
 UIColor *SGRGlassFilmColor(void) {
@@ -60,7 +99,33 @@ UIColor *SGRGlassFilmColor(void) {
 }
 
 UIColor *SGRHairline(void) {
-    return [UIColor colorWithWhite:1 alpha:SGRIncreaseContrast() ? 0.20 : 0.12];
+    static UIColor *normal, *contrast;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        normal = [UIColor colorWithWhite:1 alpha:0.12];
+        contrast = [UIColor colorWithWhite:1 alpha:0.20];
+    });
+    return SGRIncreaseContrast() ? contrast : normal;
+}
+
+void SGRLayoutHairline(UIView *row, const void *key, CGFloat x, CGFloat width) {
+    CALayer *line = objc_getAssociatedObject(row, key);
+    if (!line) {
+        line = [CALayer layer];
+        line.zPosition = 1;
+        objc_setAssociatedObject(row, key, line, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    // Kept as a UIColor, so the CGColor it owns lives until the write.
+    UIColor *color = SGRHairline();
+    if (!CGColorEqualToColor(line.backgroundColor, color.CGColor)) line.backgroundColor = color.CGColor;
+    if (line.superlayer != row.layer) [row.layer addSublayer:line];
+    CGFloat thickness = 1.0 / MAX(1, row.traitCollection.displayScale);
+    CGRect frame = CGRectMake(x, row.bounds.size.height - thickness, width, thickness);
+    if (CGRectEqualToRect(line.frame, frame)) return;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    line.frame = frame;
+    [CATransaction commit];
 }
 
 UIColor *SGRElevated(UIColor *field) {
@@ -92,9 +157,19 @@ UIFont *SGRFont(UIFontTextStyle style, UIFontWeight weight, UIContentSizeCategor
 
 UIFont *SGRMonospacedDigitsFont(UIFont *font) {
     if (!font) return nil;
+    static NSCache<UIFont *, UIFont *> *cache;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        cache = [NSCache new];
+        cache.countLimit = 32;
+    });
+    UIFont *cached = [cache objectForKey:font];
+    if (cached) return cached;
     NSArray *features = @[@{UIFontFeatureTypeIdentifierKey: @(kNumberSpacingType), UIFontFeatureSelectorIdentifierKey: @(kMonospacedNumbersSelector)}];
     UIFontDescriptor *descriptor = [font.fontDescriptor fontDescriptorByAddingAttributes:@{UIFontDescriptorFeatureSettingsAttribute: features}];
-    return [UIFont fontWithDescriptor:descriptor size:font.pointSize];
+    UIFont *made = [UIFont fontWithDescriptor:descriptor size:font.pointSize];
+    if (made) [cache setObject:made forKey:font];
+    return made;
 }
 
 BOOL SGRReduceMotion(void) {
@@ -111,7 +186,7 @@ BOOL SGRIncreaseContrast(void) {
 
 void SGRAnimate(SGRMotion motion, void (^animations)(void), void (^completion)(BOOL finished)) {
     if (!animations) return;
-    if ((motion == SGRMotionLayout || motion == SGRMotionPress || motion == SGRMotionBar) && SGRReduceMotion()) {
+    if ((motion == SGRMotionLayout || motion == SGRMotionPress || motion == SGRMotionBar || motion == SGRMotionCompactBar) && SGRReduceMotion()) {
         [UIView performWithoutAnimation:animations];
         if (completion) completion(YES);
         return;
@@ -123,6 +198,9 @@ void SGRAnimate(SGRMotion motion, void (^animations)(void), void (^completion)(B
             break;
         case SGRMotionBar:
             [UIView animateWithDuration:kBarDuration delay:0 usingSpringWithDamping:1 initialSpringVelocity:0 options:options animations:animations completion:completion];
+            break;
+        case SGRMotionCompactBar:
+            [UIView animateWithDuration:kCompactBarDuration delay:0 usingSpringWithDamping:kCompactBarDamping initialSpringVelocity:0 options:options animations:animations completion:completion];
             break;
         case SGRMotionPress:
             [UIView animateWithDuration:kPressDuration delay:0 usingSpringWithDamping:kPressDamping initialSpringVelocity:0 options:options animations:animations completion:completion];
@@ -153,8 +231,9 @@ void SGRAnimateLayout(UIView *host, void (^animations)(void), void (^completion)
         SGRAnimate(SGRMotionLayout, animations, completion);
         return;
     }
-    // Snapshot the host, so the layout changes in place while the old picture dissolves.
+    // Snapshot the host, so the layout changes in place while the old picture dissolves. In the transition's own block it
+    // would still slide under the picture.
     [UIView transitionWithView:host duration:0.2
         options:UIViewAnimationOptionTransitionCrossDissolve | UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction
-        animations:animations completion:completion];
+        animations:^{ [UIView performWithoutAnimation:animations]; } completion:completion];
 }

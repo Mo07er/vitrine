@@ -48,6 +48,10 @@ static UIColor *coverColor(void) {
     return made;
 }
 
+UIColor *SGRPlayerLitColor(void) {
+    return SGRPlayerFollowsCover() && sg_cover >= 0 ? coverColor() : SGRAccent();
+}
+
 // -[UIColor getHue:saturation:brightness:alpha:] worked out from the components, without making a color for it.
 static void hsv(CGFloat r, CGFloat g, CGFloat b, CGFloat *h, CGFloat *s, CGFloat *v) {
     CGFloat high = MAX(r, MAX(g, b)), low = MIN(r, MIN(g, b)), range = high - low;
@@ -153,7 +157,7 @@ static void paintImageView(UIImageView *view) {
 static void paintBackground(UIView *view) {
     UIColor *original = objc_getAssociatedObject(view, &kOriginalKey);
     UIColor *current = view.backgroundColor;
-    if (!original && !SGRPlayerAccentLike(current)) return;
+    if (!original && (!current || current == UIColor.clearColor || !SGRPlayerAccentLike(current))) return;
     if (!original) {
         original = current;
         objc_setAssociatedObject(view, &kOriginalKey, original, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -265,11 +269,15 @@ static BOOL isBarButton(UIView *view) {
 // The bar's two buttons, found once per bar and cover and again only when one is gone from it: the bar lays out on
 // every track change, page swipe and Jam strip move, and a walk of its hundred views on each of those was #96's kind
 // of cost. A bar with one of them, or neither (an ad, an episode), is not walked again on each layout either.
-static __weak UIView *sg_barConnect, *sg_barLike, *sg_barSearched;
+static __weak UIView *sg_barConnect;
+static __weak UIView *sg_barLike;
+static __weak UIView *sg_barSearched;
+static BOOL sg_barHasConnect, sg_barHasLike;   // found then, so one that is nil now was let go: look again
 
 static BOOL findBarButtons(UIView *bar) {
     UIView *connect = sg_barConnect, *like = sg_barLike;
-    if (bar == sg_barSearched && (!connect || [connect isDescendantOfView:bar]) && (!like || [like isDescendantOfView:bar]))
+    if (bar == sg_barSearched && (!sg_barHasConnect || [connect isDescendantOfView:bar]) &&
+        (!sg_barHasLike || [like isDescendantOfView:bar]))
         return connect || like;
     sg_barSearched = bar;
     __block UIView *foundConnect = nil, *foundLike = nil;
@@ -280,11 +288,14 @@ static BOOL findBarButtons(UIView *bar) {
     });
     sg_barConnect = foundConnect;
     sg_barLike = foundLike;
+    sg_barHasConnect = foundConnect != nil;
+    sg_barHasLike = foundLike != nil;
     SGForEachView(foundConnect, ^(UIView *inner) {
         if (![inner isKindOfClass:UIImageView.class] || objc_getAssociatedObject(inner, &kObservedKey)) return;
         objc_setAssociatedObject(inner, &kObservedKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        // The tint set back reports too, and stops there: the image is the tint made for this cover.
-        SGRObserveImage((UIImageView *)inner, ^(UIImageView *changed) { paintImageView(changed); });
+        // The tint set back reports too, and stops there: the image is the tint made for this cover. A key of its own:
+        // a view keeps one block for each, and the footer's stand-in for this button watches it under NULL.
+        SGRObserveImage((UIImageView *)inner, &kObservedKey, ^(UIImageView *changed) { paintImageView(changed); });
     });
     return foundConnect || foundLike;
 }
@@ -319,9 +330,11 @@ void SGRPlayerSetCoverAccent(UIColor *cover) {
     %orig;
     if (sg_cover < 0 && !objc_getAssociatedObject(self, &kTintedKey)) return;
     UIView *stack = sg_stack, *bar = sgr_nowPlayingRoot, *button = (UIView *)self;
+    UIWindow *window = button.window;
+    if (!window) return;
     // A descendant shares the stack's window, so a button in another (or the stack off screen) skips the walk up.
-    if (stack && button.window == stack.window && [button isDescendantOfView:stack]) SGRPlayerPaintCover(button);
-    else if (bar && (isBarButton(button) || isBarButton(button.superview)) && [button isDescendantOfView:bar]) paintTree(button);
+    if (stack && window == stack.window && [button isDescendantOfView:stack]) SGRPlayerPaintCover(button);
+    else if (bar && window == bar.window && (isBarButton(button) || isBarButton(button.superview)) && [button isDescendantOfView:bar]) paintTree(button);
 }
 %end
 

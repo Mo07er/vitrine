@@ -15,14 +15,7 @@ _Static_assert(kSGDSPEngineBlock == kSGDSPConvolverBlock && kSGDSPEngineBlock ==
 
 // The FIFO the processed blocks wait in: a power of two holding the primed block, the one being handed out
 // and the one just made, with room to spare.
-enum { kRing = 4 * kSGDSPEngineBlock };
-
-// The order a block goes through the effects: tone, then dynamics and color, the script, the stereo image,
-// and the rooms last.
-typedef enum {
-    SlotBass, SlotEqualizer, SlotGraphicEq, SlotDDC, SlotCompander, SlotTube, SlotLiveprog, SlotWide, SlotCrossfeed,
-    SlotConvolver, SlotReverb, SlotCount,
-} Slot;
+enum { kRingBlocks = 8, kRing = kRingBlocks * kSGDSPEngineBlock };
 
 static void runConvolver(void *state, float *left, float *right, uint32_t frames) {
     SGDSPConvolverProcess(state, left, right);
@@ -47,12 +40,14 @@ static const struct {
     [SlotCrossfeed] = {SGDSPCrossfeedRun, free},
     [SlotConvolver] = {runConvolver, freeConvolver},
     [SlotReverb] = {SGDSPReverbRun, SGDSPReverbFree},
+    [SlotAmbient] = {SGDSPAmbientRun, free},
 };
 
 typedef struct {
     void *state;      // running; NULL while off
     void *leaving;    // what `state` replaced: faded out over the next block, then the config side's to free
     bool fade;        // the next block crossfades from `leaving` to `state`, NULL being the dry sound
+    bool broken;      // gave what is no sound (isSound), and is not run again: `state`, or with `fade` what it left as `leaving`
 } Effect;
 
 struct SGDSPEngine {
@@ -68,11 +63,14 @@ struct SGDSPEngine {
     float balanceTarget[2], balance[2];   // the left and right gains the balance asks for, and the ones reached
 
     // The render thread's alone.
+    float sourceGain;                 // what the sound was scaled by before it came; the ambient sound reads it
     uint32_t fill;                    // frames in the block being gathered
     uint64_t written, read;           // frames into and out of the ring, the written ones a block ahead
     float blockLeft[kSGDSPEngineBlock], blockRight[kSGDSPEngineBlock];
     float fromLeft[kSGDSPEngineBlock], fromRight[kSGDSPEngineBlock];
     float ringLeft[kRing], ringRight[kRing];
+    float ringMusic[kRing];           // the blocks an ambient sound is in, mono and without it
+    bool ringAmbient[kRingBlocks];    // which those are
 
     atomic_uint_fast64_t blocks, dry, faults;
     atomic_uint_fast64_t averageBits, peakNanos;
@@ -118,6 +116,7 @@ static void startOver(SGDSPEngine *engine) {
     engine->written = kSGDSPEngineBlock;
     memset(engine->ringLeft, 0, kSGDSPEngineBlock * sizeof(float));
     memset(engine->ringRight, 0, kSGDSPEngineBlock * sizeof(float));
+    engine->ringAmbient[0] = false;
 }
 
 SGDSPEngine *SGDSPEngineCreate(double sampleRate) {
@@ -131,7 +130,7 @@ SGDSPEngine *SGDSPEngineCreate(double sampleRate) {
     }
     engine->rate = sampleRate;
     storeDouble(&engine->rateBits, sampleRate);
-    engine->gain = engine->gainTarget = engine->limiter = 1;
+    engine->gain = engine->gainTarget = engine->limiter = engine->sourceGain = 1;
     engine->balance[0] = engine->balance[1] = engine->balanceTarget[0] = engine->balanceTarget[1] = 1;
     SGDSPEngineSetOutput(engine, 0, -0.1, 60);
     startOver(engine);
@@ -178,7 +177,7 @@ void SGDSPEngineSetSampleRate(SGDSPEngine *engine, double sampleRate) {
     if (validRate(sampleRate) && sampleRate != engine->rate) dropAll(engine, sampleRate);
 }
 
-void SGDSPEngineReset(SGDSPEngine *engine) {
+void SGDSPEngineDropEffects(SGDSPEngine *engine) {
     dropAll(engine, engine->rate);
 }
 
@@ -199,24 +198,48 @@ void SGDSPEngineCollect(SGDSPEngine *engine) {
 
 #pragma mark - the render thread
 
+// Whether every sample's magnitude is at most the float whose bits `most` is. Run after every effect, so by the bits,
+// which the compiler does four at a time: without the sign they order as the floats do, infinity and NaN above all.
+static bool within(const float *left, const float *right, uint32_t most) {
+    uint32_t bad = 0;
+    for (uint32_t i = 0; i < kSGDSPEngineBlock; i++) {
+        uint32_t l, r;
+        memcpy(&l, &left[i], sizeof l);
+        memcpy(&r, &right[i], sizeof r);
+        bad |= (uint32_t)((l & 0x7fffffff) > most) | (uint32_t)((r & 0x7fffffff) > most);
+    }
+    return !bad;
+}
+
 static bool allFinite(const float *left, const float *right) {
-    // Anything times zero is zero, but for NaN and infinity: the sum is NaN when one of them is.
-    float sum = 0;
-    for (uint32_t i = 0; i < kSGDSPEngineBlock; i++) sum += left[i] * 0.0f + right[i] * 0.0f;
-    return sum == sum;
+    return within(left, right, 0x7f7fffff);   // FLT_MAX
+}
+
+// Finite, and of a size an effect can have meant. One growing without end is caught here, before its sound overflows in
+// an effect after it, which would be blamed.
+static bool isSound(const float *left, const float *right) {
+    return within(left, right, 0x501502f9);   // 1e10
 }
 
 static void crossfade(SGDSPEngine *engine, Slot slot, float *left, float *right) {
     Effect *effect = &engine->effects[slot];
     memcpy(engine->fromLeft, left, sizeof engine->fromLeft);
     memcpy(engine->fromRight, right, sizeof engine->fromRight);
-    if (effect->leaving) kKinds[slot].run(effect->leaving, engine->fromLeft, engine->fromRight, kSGDSPEngineBlock);
+    if (effect->leaving && !effect->broken) {
+        kKinds[slot].run(effect->leaving, engine->fromLeft, engine->fromRight, kSGDSPEngineBlock);
+        // Broken in its last block: faded from silence, so that what replaces it is not blamed.
+        if (!isSound(engine->fromLeft, engine->fromRight)) {
+            memset(engine->fromLeft, 0, sizeof engine->fromLeft);
+            memset(engine->fromRight, 0, sizeof engine->fromRight);
+        }
+    }
     if (effect->state) kKinds[slot].run(effect->state, left, right, kSGDSPEngineBlock);
     for (uint32_t i = 0; i < kSGDSPEngineBlock; i++) {
         left[i] = engine->fromLeft[i] + (left[i] - engine->fromLeft[i]) * sg_ramp[i];
         right[i] = engine->fromRight[i] + (right[i] - engine->fromRight[i]) * sg_ramp[i];
     }
     effect->fade = false;
+    effect->broken = false;
 }
 
 // Each side's gain moving to its target over the block, like the output gain's own; answers whether it did
@@ -252,15 +275,28 @@ static void output(SGDSPEngine *engine, float *left, float *right) {
     engine->limiter = limiter;
 }
 
-// The block through what is on; answers whether anything touched it.
+// The block through what is on; answers whether anything touched it. It stops where the block is no sound any more,
+// so that reaches the state of no effect after the one that gave it.
 static bool process(SGDSPEngine *engine, float *left, float *right) {
     bool active = false;
+    uint64_t at = engine->written & (kRing - 1);
     for (int s = 0; s < SlotCount; s++) {
         Effect *effect = &engine->effects[s];
+        if (!effect->fade && (!effect->state || effect->broken)) continue;
+        // Came in like that: no effect's doing.
+        if (!active && !allFinite(left, right)) return true;
+        if (s == SlotAmbient) {
+            for (uint32_t i = 0; i < kSGDSPEngineBlock; i++) engine->ringMusic[at + i] = 0.5f * (left[i] + right[i]);
+            engine->ringAmbient[at / kSGDSPEngineBlock] = true;
+        }
         if (effect->fade) crossfade(engine, (Slot)s, left, right);
-        else if (effect->state) kKinds[s].run(effect->state, left, right, kSGDSPEngineBlock);
-        else continue;
+        else kKinds[s].run(effect->state, left, right, kSGDSPEngineBlock);
         active = true;
+        if (!isSound(left, right)) {
+            // Being turned off, it has no state left: the crossfade out overflowed, and there is nothing to drop.
+            effect->broken = effect->state != NULL;
+            return true;
+        }
     }
     // After the stereo effects, which would mix the sides back together, and before the limiter that sees the peaks.
     if (balance(engine, left, right)) active = true;
@@ -276,6 +312,7 @@ static void runBlock(SGDSPEngine *engine) {
     float *left = engine->ringLeft + at, *right = engine->ringRight + at;
     memcpy(left, engine->blockLeft, sizeof engine->blockLeft);
     memcpy(right, engine->blockRight, sizeof engine->blockRight);
+    engine->ringAmbient[at / kSGDSPEngineBlock] = false;
     if (pthread_mutex_trylock(&engine->lock) != 0) {
         atomic_fetch_add_explicit(&engine->dry, 1, memory_order_relaxed);
     } else {
@@ -289,15 +326,18 @@ static void runBlock(SGDSPEngine *engine) {
             atomic_store_explicit(&engine->peakNanos, nanos, memory_order_relaxed);
         }
         atomic_fetch_add_explicit(&engine->blocks, 1, memory_order_relaxed);
-        // An effect gone unstable would put NaN into its own state and every block after; silence rather
-        // than noise, and the config side resets the engine when it sees the count move.
-        if (active && !allFinite(left, right)) {
+        // Silence rather than noise. The effect that gave it, if one did, is left out from the next block on.
+        if (active && !isSound(left, right)) {
             memset(left, 0, sizeof engine->blockLeft);
             memset(right, 0, sizeof engine->blockRight);
             atomic_fetch_add_explicit(&engine->faults, 1, memory_order_relaxed);
         }
     }
     engine->written += kSGDSPEngineBlock;
+}
+
+void SGDSPEngineSetSourceGain(SGDSPEngine *engine, float gain) {
+    engine->sourceGain = gain;
 }
 
 void SGDSPEngineProcess(SGDSPEngine *engine, float *left, float *right, uint32_t frames) {
@@ -326,6 +366,23 @@ void SGDSPEngineProcess(SGDSPEngine *engine, float *left, float *right, uint32_t
             out += count;
         }
     }
+}
+
+bool SGDSPEngineMusic(const SGDSPEngine *engine, float *mono, uint32_t frames) {
+    // The ring still holds what was read last, but for the blocks written over it since.
+    if (!frames || frames > engine->read || engine->written - engine->read + frames > kRing) return false;
+    uint64_t from = engine->read - frames;
+    bool ambient = false;
+    for (uint64_t block = from / kSGDSPEngineBlock; block <= (engine->read - 1) / kSGDSPEngineBlock; block++) {
+        ambient = ambient || engine->ringAmbient[block % kRingBlocks];
+    }
+    if (!ambient) return false;
+    for (uint32_t i = 0; i < frames; i++) {
+        uint32_t at = (uint32_t)((from + i) & (kRing - 1));
+        mono[i] = engine->ringAmbient[at / kSGDSPEngineBlock] ? engine->ringMusic[at] * engine->gain
+                                                             : 0.5f * (engine->ringLeft[at] + engine->ringRight[at]);
+    }
+    return true;
 }
 
 void SGDSPEngineRestart(SGDSPEngine *engine) {
@@ -367,10 +424,11 @@ static void install(SGDSPEngine *engine, Slot slot, void *state) {
     SGDSPEngineCollect(engine);
 }
 
-// The running state, under the lock, for a setter to change in place; NULL (and the lock released) when off.
+// The running state, under the lock, for a setter to change in place; NULL (and the lock released) when off or broken.
 static void *running(SGDSPEngine *engine, Slot slot) {
     pthread_mutex_lock(&engine->lock);
-    void *state = engine->effects[slot].state;
+    Effect *effect = &engine->effects[slot];
+    void *state = effect->broken && !effect->fade ? NULL : effect->state;
     if (!state) pthread_mutex_unlock(&engine->lock);
     return state;
 }
@@ -454,6 +512,20 @@ void SGDSPEngineSetReverb(SGDSPEngine *engine, bool on, int preset, float amount
     install(engine, SlotReverb, SGDSPReverbCreate(engine->rate, preset, amount));
 }
 
+void SGDSPEngineSetAmbient(SGDSPEngine *engine, bool on, int sound, double levelPercent) {
+    if (!on) {
+        install(engine, SlotAmbient, NULL);
+        return;
+    }
+    SGDSPAmbient *ambient = running(engine, SlotAmbient);
+    if (ambient) {
+        bool same = SGDSPAmbientSet(ambient, sound, levelPercent);
+        done(engine);
+        if (same) return;
+    }
+    install(engine, SlotAmbient, SGDSPAmbientCreate(engine->rate, sound, levelPercent, &engine->sourceGain));
+}
+
 void SGDSPEngineSetStereoWide(SGDSPEngine *engine, bool on, double levelPercent) {
     if (!on) {
         install(engine, SlotWide, NULL);
@@ -509,6 +581,14 @@ bool SGDSPEngineSetGraphicEq(SGDSPEngine *engine, bool on, const char *nodes, ch
         copyError(error, errorSize, "Not in AutoEq's GraphicEQ format (\"GraphicEQ: 20 -1.2; 21 -1.1; ...\")");
         return false;
     }
+    // A flat curve would be a convolution with a single impulse, so no stage is run for it.
+    bool flat = true;
+    for (int i = 0; i < curve.count && flat; i++) flat = curve.gains[i] == 0;
+    if (flat) {
+        SGDSPFreeGraphicEq(&curve);
+        install(engine, SlotGraphicEq, NULL);
+        return true;
+    }
     int taps = 0;
     float *impulse = SGDSPDesignGraphicEq(&curve, engine->rate, &taps);
     SGDSPFreeGraphicEq(&curve);
@@ -562,6 +642,27 @@ bool SGDSPEngineSetLiveprog(SGDSPEngine *engine, bool on, const char *script, ch
     SGDSPLiveprog *liveprog = on ? SGDSPLiveprogCreate(script, engine->rate, error, errorSize) : NULL;
     install(engine, SlotLiveprog, liveprog);
     return !on || liveprog;
+}
+
+bool SGDSPEngineDropStoppedLiveprog(SGDSPEngine *engine) {
+    SGDSPLiveprog *liveprog = running(engine, SlotLiveprog);
+    if (!liveprog) return false;
+    bool stopped = SGDSPLiveprogStopped(liveprog);
+    done(engine);
+    if (stopped) install(engine, SlotLiveprog, NULL);
+    return stopped;
+}
+
+int SGDSPEngineDropBroken(SGDSPEngine *engine) {
+    for (int s = 0; s < SlotCount; s++) {
+        pthread_mutex_lock(&engine->lock);
+        bool broken = engine->effects[s].broken && !engine->effects[s].fade;
+        pthread_mutex_unlock(&engine->lock);
+        if (!broken) continue;
+        install(engine, (Slot)s, NULL);
+        return s;
+    }
+    return -1;
 }
 
 #pragma mark - curves

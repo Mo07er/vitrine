@@ -49,9 +49,10 @@ static const CGFloat kCorner = 16, kGap = 8;
 // back button is no such item: it is a direct subview of the content view.
 static UIView *stackIn(UIView *content, BOOL leading) {
     CGFloat middle = content.bounds.size.width / 2;
+    BOOL left = leading != SGRRightToLeft(content);
     for (UIView *sub in content.subviews) {
-        if (![NSStringFromClass(sub.class) isEqualToString:@"_UIButtonBarStackView"]) continue;
-        if ((CGRectGetMidX(sub.frame) < middle) == leading) return sub;
+        if (!SGClassIs(sub.class, @"_UIButtonBarStackView")) continue;
+        if ((CGRectGetMidX(sub.frame) < middle) == left) return sub;
     }
     return nil;
 }
@@ -63,7 +64,6 @@ UIView *SGRBarStackButton(UIView *content, BOOL leading) {
     return nil;
 }
 
-// The button of such an item at the leading edge.
 static UIView *leadingItemOf(UIView *content) {
     UIView *button = SGRChildNamed(stackIn(content, YES), @"_UIButtonBarButton");
     return button.bounds.size.width > 1 ? button : nil;
@@ -93,7 +93,7 @@ static UIView *extraOf(UIView *content) {
 }
 
 static BOOL isShare(UIView *control) {
-    __block BOOL share = [NSStringFromClass(control.class) containsString:@"ShareButton"];
+    __block BOOL share = SGClassNamed(control.class, @"ShareButton");
     SGForEachView(control, ^(UIView *v) {
         if ([v.accessibilityIdentifier hasSuffix:@"ShareButton"]) share = YES;
     });
@@ -110,13 +110,9 @@ static void conceal(UIView *view) {
 static void reveal(UIView *view) {
     if (!view) return;
     objc_setAssociatedObject(view, &kConcealedKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    view.layer.hidden = NO;
-    view.layer.mask = nil;
-    view.userInteractionEnabled = YES;
-    view.accessibilityElementsHidden = NO;
+    SGRReveal(view);
 }
 
-// Spotify's blur: the plain view of the navigation controller's that holds a visual effect view.
 UIView *SGRBarBlurOf(UINavigationController *navigation) {
     for (UIView *sub in navigation.view.subviews) {
         if (![sub isMemberOfClass:UIView.class]) continue;
@@ -240,18 +236,19 @@ void SGRSyncBarBlur(UINavigationController *navigation) {
 }
 @end
 
-BOOL SGRPageIsOrHolds(UIViewController *top, Class page) {
-    if (!top || !page) return NO;
-    NSMutableArray *queue = [NSMutableArray arrayWithObject:top];
-    for (int depth = 0; depth < 7 && queue.count; depth++) {
-        NSMutableArray *next = [NSMutableArray array];
-        for (UIViewController *vc in queue) {
-            if ([vc isKindOfClass:page]) return YES;
-            [next addObjectsFromArray:vc.childViewControllers];
-        }
-        queue = next;
+// `top` itself is depth 0; controllers 7 levels down are not looked at.
+static BOOL isOrHolds(UIViewController *vc, Class page, int depth) {
+    if ([vc isKindOfClass:page]) return YES;
+    if (depth >= 6) return NO;
+    for (UIViewController *child in vc.childViewControllers) {
+        if (isOrHolds(child, page, depth + 1)) return YES;
     }
     return NO;
+}
+
+BOOL SGRPageIsOrHolds(UIViewController *top, Class page) {
+    if (!top || !page) return NO;
+    return isOrHolds(top, page, 0);
 }
 
 #pragma mark - the title

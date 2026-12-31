@@ -52,7 +52,7 @@ static void dressDefault(UIView *stack) {
     UIView *avatar = nil;
     NSUInteger count = 0;
     for (UIView *sub in stack.subviews) {
-        if (![NSStringFromClass(sub.class) hasSuffix:@"AvatarView"]) continue;
+        if (!SGClassEndsWith(sub.class, @"AvatarView")) continue;
         count++;
         avatar = sub;
     }
@@ -68,7 +68,7 @@ static void dressDefault(UIView *stack) {
     if (source && !objc_getAssociatedObject(source, &kFallbackImageWatch)) {
         objc_setAssociatedObject(source, &kFallbackImageWatch, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         __weak UIView *weakStack = stack;
-        SGRObserveImage(source, ^(UIImageView *changed) {
+        SGRObserveImage(source, NULL, ^(UIImageView *changed) {
             if (weakStack.window) dressDefault(weakStack);
         });
     }
@@ -113,13 +113,13 @@ static void dressDefault(UIView *stack) {
     if (row) SGRPassView(row, ^(UIView *v) {
         if (![v.accessibilityIdentifier isEqualToString:@"Components.UI.ChatRow"]) return;
         SGForEachView(v, ^(UIView *child) {
-            if ([NSStringFromClass(child.class) hasSuffix:@"FaceStackView"]) dressDefault(child);
+            if (SGClassEndsWith(child.class, @"FaceStackView")) dressDefault(child);
         });
         if (!objc_getAssociatedObject(v, &kFallbackRescan)) {
             objc_setAssociatedObject(v, &kFallbackRescan, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             SGRRepeatViewPass(v, @[@0.08, @0.35], ^(UIView *again) {
                 SGForEachView(again, ^(UIView *child) {
-                    if ([NSStringFromClass(child.class) hasSuffix:@"FaceStackView"]) dressDefault(child);
+                    if (SGClassEndsWith(child.class, @"FaceStackView")) dressDefault(child);
                 });
             });
         }

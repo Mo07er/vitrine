@@ -154,8 +154,10 @@ static NSArray *pair(CGPoint p) {
 
 // A finger down at `from`, moved to `to` over `duration` s at 60 Hz, held still `hold` s, lifted at `to`.
 // With no hold the last move is the lift, so a quick one flings.
-static NSTimeInterval sPress;
+static NSTimeInterval sPress;   // swipe --press, spent by the touch it was given for
 static NSDictionary *finger(CGPoint from, CGPoint to, NSTimeInterval duration, NSTimeInterval hold) {
+    NSTimeInterval press = sPress;
+    sPress = 0;
     requireTouches();
     __block UITouch *touch = nil;
     NSDictionary *down = onMain(^id {
@@ -185,7 +187,7 @@ static NSDictionary *finger(CGPoint from, CGPoint to, NSTimeInterval duration, N
         });
     };
     @try {
-        if (sPress > 0) { pause_(sPress); move(from, UITouchPhaseStationary); }
+        if (press > 0) { pause_(press); move(from, UITouchPhaseStationary); }
         NSUInteger steps = duration > 0 ? MAX(2, (NSUInteger)(duration * 60)) : 0;
         for (NSUInteger i = 1; i <= steps; i++) {
             pause_(1.0 / 60);
@@ -235,7 +237,8 @@ static NSString *textOf(UIView *view) {
     if ([view isKindOfClass:UIButton.class]) return ((UIButton *)view).currentTitle;
     if (![view respondsToSelector:@selector(text)] || [view methodSignatureForSelector:@selector(text)].methodReturnType[0] != '@') return nil;
     id text = ((id (*)(id, SEL))objc_msgSend)(view, @selector(text));
-    return [text isKindOfClass:NSString.class] ? text : nil;
+    // A Mod Settings title wearing "New" ends in the capsule's attachment character.
+    return [text isKindOfClass:NSString.class] ? [text stringByReplacingOccurrencesOfString:@"\uFFFC" withString:@""] : nil;
 }
 
 static BOOL isShown(UIView *view) {
@@ -274,6 +277,13 @@ static BOOL matches(UIView *view, NSDictionary *p) {
     if (p[@"label"] && !same(view.accessibilityLabel, p[@"label"], contains)) return NO;
     if (p[@"text"] && !same(textOf(view), p[@"text"], contains)) return NO;
     return YES;
+}
+
+// Whether a tap on the middle of `view` reaches it: a submenu lies over its parent's rows, which stay in the tree.
+static BOOL takesTaps(UIView *view) {
+    CGPoint middle = [view convertPoint:CGPointMake(CGRectGetMidX(view.bounds), CGRectGetMidY(view.bounds)) toView:nil];
+    UIView *hit = [view.window hitTest:middle withEvent:nil];
+    return hit && ([view isDescendantOfView:hit] || [hit isDescendantOfView:view]);
 }
 
 static UIViewController *topController(NSMutableArray<NSString *> *path, NSMutableArray<NSString *> *presented);
@@ -406,9 +416,8 @@ static UIView *controllerView(NSString *name) {
     Class cls = NSClassFromString(name);
     if (!cls) return nil;
     for (UIWindow *window in windows()) {
-        __block UIView *found = nil;
-        SGForEachView(window, ^(UIView *view) {
-            if (!found && [view.nextResponder isKindOfClass:cls] && isShown(view)) found = view;
+        UIView *found = SGFirstView(window, ^BOOL(UIView *view) {
+            return [view.nextResponder isKindOfClass:cls] && isShown(view);
         });
         if (found) return found;
     }
@@ -427,9 +436,8 @@ static BOOL isMenuPart(UIView *view) {
 
 static UIView *shownMenu(void) {
     for (UIWindow *window in windows()) {
-        __block UIView *found = nil;
-        SGForEachView(window, ^(UIView *view) {
-            if (!found && [NSStringFromClass(view.class) hasPrefix:@"_UIContextMenuView"] && isShown(view)) found = view;
+        UIView *found = SGFirstView(window, ^BOOL(UIView *view) {
+            return [NSStringFromClass(view.class) hasPrefix:@"_UIContextMenuView"] && isShown(view);
         });
         if (found) return found;
     }
@@ -523,9 +531,10 @@ static UIView *firstResponder(void) {
 static NSArray<UIView *> *tabItems(NSMutableArray<NSString *> *titles) {
     for (UIWindow *window in windows()) {
         __block UIView *bar = nil;
-        SGForEachView(window, ^(UIView *view) {
-            if (bar || !isShown(view)) return;
+        SGFirstView(window, ^BOOL(UIView *view) {
+            if (!isShown(view)) return NO;
             if ([view isKindOfClass:UITabBar.class] || [NSStringFromClass(view.class) isEqualToString:@"_TtC23NavigationUI_TabBarImpl10TabBarView"]) bar = view;
+            return bar != nil;
         });
         if (!bar) continue;
         NSMutableArray<UIView *> *items = [NSMutableArray array];
@@ -560,8 +569,9 @@ static NSArray<UIView *> *tabItems(NSMutableArray<NSString *> *titles) {
             for (UIView *item in SGRowIn(bar).arrangedSubviews) {
                 if (!isShown(item)) continue;
                 __block NSString *title = item.accessibilityLabel;
-                SGForEachView(item, ^(UIView *v) {
+                SGFirstView(item, ^BOOL(UIView *v) {
                     if (!title.length && textOf(v).length) title = textOf(v);
+                    return title.length > 0;
                 });
                 [items addObject:item];
                 [titles addObject:title ?: @""];
@@ -904,12 +914,17 @@ static NSDictionary<NSString *, SGCommand> *commands(void) {
             },
             @"player.close" : ^NSDictionary *(NSDictionary *p) {
                 NSDictionary *where = onMain(^id {
+                    // The redesign's grabber; under a player style, and in Spotify's look, the arrow's corner.
+                    UIView *grabber = pick(@{@"id" : @"vitrine-player-grabber-touch"}, nil);
+                    if (grabber && [grabber.window hitTest:[grabber convertPoint:CGPointMake(CGRectGetMidX(grabber.bounds), CGRectGetMidY(grabber.bounds)) toView:nil] withEvent:nil] == grabber) {
+                        return @{@"point" : [NSValue valueWithCGPoint:screenCenter(grabber)], @"target" : describe(grabber)};
+                    }
                     for (NSString *identifier in @[@"now-playing-minimize-button", @"mobile-nowplaying-close-button"]) {
-                        UIView *button = pick(@{@"id" : identifier}, nil);
+                        UIView *button = grabber ? findAll(@{@"id" : identifier}, nil).firstObject : pick(@{@"id" : identifier}, nil);
                         if (button) return @{@"point" : [NSValue valueWithCGPoint:screenCenter(button)], @"target" : describe(button)};
                     }
                     if (!playerShown()) return @{};
-                    fail(@"the player is open but its down arrow is not found");
+                    fail(@"the player is open but neither its grabber nor its down arrow is found");
                 });
                 if (!where.count) return @{@"note" : @"the player was not open"};
                 return touchAt(where, 0.08);
@@ -918,8 +933,14 @@ static NSDictionary<NSString *, SGCommand> *commands(void) {
                 NSDictionary *where = onMain(^id {
                     Class player = NSClassFromString(kPlayerClass);
                     UIView *more = nil;
+                    // The redesign's ⋯ in the title row; under a player style, and in Spotify's look, the corner's.
+                    for (UIView *view in findAll(@{@"id" : @"vitrine-player-more"}, nil)) {
+                        CGPoint middle = [view convertPoint:CGPointMake(CGRectGetMidX(view.bounds), CGRectGetMidY(view.bounds)) toView:nil];
+                        if (isShown(view) && [[view.window hitTest:middle withEvent:nil] isDescendantOfView:view]) return @{@"point" : [NSValue valueWithCGPoint:screenCenter(view)], @"target" : describe(view)};
+                    }
+                    BOOL redesigned = findAll(@{@"id" : @"vitrine-player-more"}, nil).count > 0;
                     for (UIView *view in findAll(@{@"id" : @"Context menu"}, nil)) {
-                        if (isShown(view) && insideController(view, player)) more = view;
+                        if ((redesigned || isShown(view)) && insideController(view, player)) more = view;
                     }
                     if (!more) fail(@"%@", playerShown() ? @"the player's ⋯ (id=Context menu) is not shown" : @"the player is not open (player.open)");
                     return @{@"point" : [NSValue valueWithCGPoint:screenCenter(more)], @"target" : describe(more)};
@@ -931,8 +952,8 @@ static NSDictionary<NSString *, SGCommand> *commands(void) {
                 if (!title) fail(@"menu.pick takes the row's title");
                 NSDictionary *where = onMain(^id {
                     if (!shownMenu()) fail(@"no menu is up");
-                    UIView *row = titled(title, ^BOOL(UIView *v) { return insideMenu(v); });
-                    if (!row) fail(@"the menu has no row \"%@\"", title);
+                    UIView *row = titled(title, ^BOOL(UIView *v) { return insideMenu(v) && takesTaps(v); });
+                    if (!row) fail(@"the menu has no row \"%@\" that is on the screen and not covered", title);
                     return @{@"point" : [NSValue valueWithCGPoint:screenCenter(row)], @"target" : describe(row)};
                 });
                 return touchAt(where, 0.08);
@@ -960,14 +981,14 @@ static NSDictionary<NSString *, SGCommand> *commands(void) {
                     return @{@"speed" : @(SGPlayerSpeed())};
                 });
             },
-            // The mod's own output gain, 0 to 1, as the sleep timer fades with: gain 0 mutes a test run on the simulator,
-            // which has no volume control.
+            // The mod's own output gain, 0 to 1, as the sleep timer fades with. In the simulator, which has no volume
+            // control, a factor of its own over that gain: 0 from launch on, until this sends more.
             @"gain" : ^NSDictionary *(NSDictionary *p) {
                 id value = p[@"value"] ?: p[@"arg"];
                 if (!value) fail(@"gain takes 0 to 1");
                 float gain = [value floatValue];
                 return onMain(^id {
-                    SGPlayerSetGain(gain);
+                    if (!SGPlayerSetTestGain(gain)) SGPlayerSetGain(gain);
                     return @{@"gain" : @(gain)};
                 });
             },

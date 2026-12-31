@@ -135,7 +135,7 @@ static void dressBordered(UIView *button) {
 // LazyElementView, which Spotify's layout puts in the 370pt container of the waveform ({171, 169}, 48x32).
 static UIView *playElement(void) {
     UIView *element = sg_mixPlay.superview.superview;
-    if (!element || ![NSStringFromClass(element.class) containsString:@"MixingPlayButtonElement"]) return nil;
+    if (!element || !SGClassNamed(element.class, @"MixingPlayButtonElement")) return nil;
     return element;
 }
 
@@ -255,13 +255,13 @@ static void glassBacking(UIView *view, const void *key, CGFloat radius, CACorner
 }
 
 // The MixingDismissableView of a MixingBottomSheetContainerElement: the card of one effect in the pager (350pt, r=16), or
-// the sheet of the bar picker (the width of the screen). The pager's own black MixingDismissableView, behind the cards,
+// the sheet of the bar picker (the width of the window). The pager's own black MixingDismissableView, behind the cards,
 // is in another element and stays black.
 static void dressSheetCard(UIView *view) {
-    if (![NSStringFromClass(view.superview.class) containsString:@"MixingBottomSheetContainerElement"]) return;
-    CGFloat width = view.bounds.size.width;
-    if (width < 1) return;
-    if (width >= UIScreen.mainScreen.bounds.size.width - 1) {
+    if (!SGClassNamed(view.superview.class, @"MixingBottomSheetContainerElement")) return;
+    CGFloat width = view.bounds.size.width, window = view.window.bounds.size.width;
+    if (width < 1 || window < 1) return;
+    if (width >= window - 1) {
         glassBacking(view, &kCardGlassKey, SGRSheetCornerRadius(), kTopCorners, kMixBarPickerDim);
     } else {
         glassBacking(view, &kCardGlassKey, kCardRadius, kAllCorners, kMixDim);
@@ -278,14 +278,12 @@ static void dressCustomize(UIView *button) {
     if (button.clipsToBounds) button.clipsToBounds = NO;
 }
 
-// "New effects are here": the card the promo sits in, #1F1F1F r=16.
 static void dressPromoCard(UIView *card) {
     glassBacking(card, &kPromoGlassKey, kCardRadius, kAllCorners, kMixDim);
 }
 
 %ctor {
     if (!SGRedesignedUI() || !SGBelowiOS26()) return;
-    // The bar's buttons are made after the first layout.
     SGRPassSwiftController(@"PlaylistMixing_MixingUIImpl", @"MixingEditViewController", ^(UIViewController *c) { dressBar(c); });
     Class play = SGRSwiftClass(@"PlaylistMixing_MixingUIImpl", @"MixingPlayButtonView") ?: SGRPrivateSwiftClass(@"PlaylistMixing_MixingUIImpl", @"MixingPlayButtonView");
     if (!play) SGLog(@"class PlaylistMixing_MixingUIImpl MixingPlayButtonView not found, the Mix transition's Play button keeps Spotify's plate");
@@ -296,7 +294,7 @@ static void dressPromoCard(UIView *card) {
     Class primary = NSClassFromString(kPrimaryButtonClass);
     if (!primary) SGLog(@"class Encore.Button.Primary not found, the Mix transition's More, Save and the promo's Try out keep Spotify's fills");
     SGRPassView(primary, ^(UIView *v) { dressPrimary(v); });
-    Class dismissable = SGRSwiftClass(@"PlaylistMixing_MixingUIImpl", @"MixingDismissableView");
+    Class dismissable = (SGRSwiftClass(@"PlaylistMixing_ElementKit", @"MixingDismissableView") ?: SGRSwiftClass(@"PlaylistMixing_MixingUIImpl", @"MixingDismissableView"));
     if (!dismissable) SGLog(@"class PlaylistMixing_MixingUIImpl.MixingDismissableView not found, the Mix transition's effect cards and bar picker keep Spotify's grey");
     SGRPassView(dismissable, ^(UIView *v) { dressSheetCard(v); });
     Class tertiary = NSClassFromString(@"_TtCCE16Encore_ButtonKitO16EncoreFoundation6Encore6Button8Tertiary");

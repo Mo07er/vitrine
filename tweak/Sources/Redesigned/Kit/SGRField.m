@@ -1,4 +1,5 @@
 #import "Core/SGCore.h"
+#import "Settings/SGMotion.h"
 #import "SGRField.h"
 #import "SGRFlow.h"
 #import "SGRFluid.h"
@@ -11,6 +12,10 @@ static const CGFloat kFallbackHeight = 874;   // a window-less field sizes for a
 // Where the color starts fading to black and where it is black, as shares of the window's height:
 // the redesign is AMOLED throughout (SGRAmoled.x).
 static const CGFloat kBlackFrom = 0.55, kBlackTo = 1;
+
+// A page's fade instead (mainColor): it starts at the middle of the screen and stops at this much black, which takes a
+// luminance of 0.08 to 0.05.
+static const CGFloat kPageShadeFrom = 0.5, kPageShade = 0.21;
 
 static CGFloat windowHeight(UIView *view) {
     CGFloat height = view.window.bounds.size.height;
@@ -102,6 +107,15 @@ const NSTimeInterval SGRFieldHoldLimit = 1.0;
     return self;
 }
 
+- (void)setMainColor:(BOOL)mainColor {
+    if (mainColor == _mainColor) return;
+    _mainColor = mainColor;
+    if (mainColor) _color = SGRPageColorFor(nil);
+    _solid.backgroundColor = _color.CGColor;
+    _black.colors = @[(id)[UIColor colorWithWhite:0 alpha:0].CGColor, (id)[UIColor colorWithWhite:0 alpha:mainColor ? kPageShade : 1].CGColor];
+    [self setNeedsLayout];
+}
+
 - (UIColor *)fieldColor {
     return _solidBlack ? UIColor.blackColor : _color;
 }
@@ -129,7 +143,7 @@ const NSTimeInterval SGRFieldHoldLimit = 1.0;
     [CATransaction setDisableActions:YES];
     _solid.frame = painted;
     CGFloat height = windowHeight(self), total = MAX(1, painted.size.height);
-    CGFloat from = height * kBlackFrom + bleed.top;
+    CGFloat from = height * (_mainColor ? kPageShadeFrom : kBlackFrom) + bleed.top;
     CGFloat to = MAX(from + 1, height * kBlackTo + bleed.top);
     _black.frame = painted;
     _black.locations = @[@(MIN(1, from / total)), @(MIN(1, to / total))];
@@ -147,9 +161,19 @@ const NSTimeInterval SGRFieldHoldLimit = 1.0;
 
 #pragma mark - the moving field
 
+- (void)reloadArtworkIfNeeded {
+    if (_solidBlack || !_image) return;
+    UIImage *image = _image;
+    NSString *identity = _identity;
+    _image = nil;
+    _identity = nil;
+    [self setArtwork:image identity:identity animated:NO];
+}
+
 - (void)setFluid:(BOOL)fluid {
     if (fluid == _fluid) return;
     _fluid = fluid;
+    _generation++;
     if (fluid) self.flows = NO;
     if (fluid && !_fluidLayer) {
         _fluidLayer = [SGRFluidLayer layer];
@@ -157,9 +181,10 @@ const NSTimeInterval SGRFieldHoldLimit = 1.0;
     }
     // The fluid field is the whole picture, as the moving one is.
     _fluidLayer.hidden = !fluid || _covered;
-    _black.hidden = fluid || _flows;
+    _black.hidden = fluid || _flows || _solidBlack;
     if (fluid) _backdrop.hidden = YES;
     if (fluid && _image) [_fluidLayer setArtwork:_image animated:NO];
+    else if (!fluid && !_flows) [self reloadArtworkIfNeeded];
     [self watch];
     [self updateMotion];
     [self setNeedsLayout];
@@ -168,6 +193,7 @@ const NSTimeInterval SGRFieldHoldLimit = 1.0;
 - (void)setFlows:(BOOL)flows {
     if (flows == _flows) return;
     _flows = flows;
+    _generation++;
     if (flows) self.fluid = NO;
     if (flows && !_flow) {
         _flow = [SGRFlowLayer layer];
@@ -175,9 +201,10 @@ const NSTimeInterval SGRFieldHoldLimit = 1.0;
         [self.layer insertSublayer:_flow above:_solid];
     }
     // The moving field is the whole picture: no still backdrop over it, no fade to black under it.
-    _black.hidden = flows;
+    _black.hidden = flows || _fluid || _solidBlack;
     if (flows) _backdrop.hidden = YES;
     else _flow.hidden = YES;
+    if (flows || !_fluid) [self reloadArtworkIfNeeded];
     [self watch];
     [self updateMotion];
     [self setNeedsLayout];
@@ -200,12 +227,8 @@ const NSTimeInterval SGRFieldHoldLimit = 1.0;
     _black.hidden = black || _fluid || _flows;
     if (black) _backdrop.hidden = YES;
     [CATransaction commit];
-    if (black || !_image) return;
-    UIImage *image = _image;
-    NSString *identity = _identity;
-    _image = nil;
-    _identity = nil;
-    [self setArtwork:image identity:identity animated:NO];
+    [NSNotificationCenter.defaultCenter postNotificationName:SGRFieldColorChangedNotification object:self];
+    [self reloadArtworkIfNeeded];
 }
 
 - (void)setPhoto:(UIImage *)photo {
@@ -256,6 +279,7 @@ const NSTimeInterval SGRFieldHoldLimit = 1.0;
                                       SGRCoveringWindowDidChangeNotification]) {
         [center addObserver:self selector:@selector(updateMotionSoon) name:name object:nil];
     }
+    [center addObserver:self selector:@selector(frameRateChanged) name:SGMotionChangedNotification object:nil];
     SGRObservePlayerTransition(self, ^(id owner) { [owner updateMotion]; }, ^(id owner) { [owner updateMotion]; });
 }
 
@@ -266,6 +290,12 @@ const NSTimeInterval SGRFieldHoldLimit = 1.0;
 // The power state is reported off the main thread.
 - (void)updateMotionSoon {
     dispatch_async(dispatch_get_main_queue(), ^{ [self updateMotion]; });
+}
+
+// The discs go on from where they are at the new rate (SGRKeyFlowSmooth).
+- (void)frameRateChanged {
+    _flow.moving = NO;
+    [self updateMotion];
 }
 
 - (void)updateMotion {
@@ -310,7 +340,7 @@ const NSTimeInterval SGRFieldHoldLimit = 1.0;
 
 - (void)setProvisionalColor:(UIColor *)color {
     if (_read || !color) return;
-    [self applyColor:SGRFieldColorFor(color) animated:self.window != nil];
+    [self applyColor:_mainColor ? SGRPageColorFor(color) : SGRFieldColorFor(color) animated:self.window != nil];
 }
 
 - (void)setArtwork:(UIImage *)image identity:(NSString *)identity animated:(BOOL)animated {
@@ -320,7 +350,7 @@ const NSTimeInterval SGRFieldHoldLimit = 1.0;
     if (_solidBlack) return;
     if (_fluid) [_fluidLayer setArtwork:image animated:animated && self.window != nil];
     NSUInteger generation = ++_generation;
-    SGRPaletteRequest request = {CGSizeZero, NO, YES, _flows, _mainColor};
+    SGRPaletteRequest request = {CGSizeZero, NO, YES, _flows, _mainColor, _mainColor};
     if (_showsBackdrop && !_flows && !_fluid) request.backdropSize = CGSizeMake(self.bounds.size.width > 0 ? self.bounds.size.width : 402, [self backdropHeightNow]);
     __weak SGRArtworkField *weakSelf = self;
     [SGRPalette paletteForImage:image request:request completion:^(SGRPalette *palette) {

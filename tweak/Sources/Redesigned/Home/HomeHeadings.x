@@ -100,7 +100,7 @@ static void restyle(UIView *button) {
     if (added) [button addSubview:mine];
     mine.hidden = NO;
 
-    UIFont *font = SGRFont(UIFontTextStyleTitle2, UIFontWeightBold, UIContentSizeCategoryLarge);
+    UIFont *font = SGRFont(UIFontTextStyleTitle2, UIFontWeightBold, UIContentSizeCategoryExtraExtraExtraLarge);
     if (![mine.font isEqual:font]) mine.font = font;
     if (![mine.text isEqualToString:theirs.text]) mine.text = theirs.text;
     if (![mine.textColor isEqual:theirs.textColor]) mine.textColor = theirs.textColor;
@@ -144,7 +144,7 @@ static BOOL inSongDNA(UIView *heading) {
     if (!heading.window) return NO;
     BOOL found = NO;
     for (UIResponder *r = heading; r && !found; r = r.nextResponder) {
-        found = [NSStringFromClass(r.class) containsString:@"SongDNA"];
+        found = SGClassNamed(r.class, @"SongDNA");
     }
     objc_setAssociatedObject(heading, &kInSongDNAKey, @(found), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     return found;
@@ -160,7 +160,6 @@ static void keepInfoBesideTitle(UIView *heading, UILabel *mine, UILabel *theirs)
     if (!CGAffineTransformEqualToTransform(info.transform, move)) info.transform = move;
 }
 
-// Looks again once the layout has settled, while the heading has no label with text to hold the title on.
 static void restyleWhenReady(UIView *button) {
     if (objc_getAssociatedObject(button, &kHeldKey)) return;
     NSUInteger tries = [objc_getAssociatedObject(button, &kTriesKey) unsignedIntegerValue];

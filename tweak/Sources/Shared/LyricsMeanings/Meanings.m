@@ -1,3 +1,4 @@
+#import "Core/SGLRU.h"
 #import "Core/SGCore.h"
 #import "Settings/SGModPage.h"
 #import "Headers/SPTPlayer.h"
@@ -9,6 +10,9 @@ static const NSUInteger kMostPages = 5, kPerPage = 50;
 // Shorter than this, a fragment found inside a line is more likely a common phrase than the line.
 static const NSUInteger kLeastContained = 10;
 static const double kLeastShared = 0.75;
+// Tracks whose meanings stay in memory, past which the least recently used goes: a long listening session
+// would otherwise keep every song's annotations.
+static const NSUInteger kKeptTracks = 40;
 
 @implementation SGLyricsMeaning
 @end
@@ -19,10 +23,8 @@ SGLyricsMeaningsLevel SGLyricsMeaningsShown(void) {
 }
 
 SGModRow *SGLyricsMeaningsRow(void) {
-    SGModRow *row = SGChoiceRow(@"Line meanings", nil, SGKeyLyricsMeanings,
-                                @[@"Off", @"From the artist", @"Artist and editors", @"Everyone"], SGLyricsMeaningsOff);
-    row.choiceFooter = @"Explanations from Genius. Tap the bubble after a line, or hold the line.";
-    return row;
+    return SGPickRow(@"Line meanings", @"Explanations from Genius, on the lyrics", SGKeyLyricsMeanings,
+                     @[@"Off", @"From the artist", @"Artist and editors", @"Everyone"], SGLyricsMeaningsOff);
 }
 
 #pragma mark - text
@@ -83,7 +85,7 @@ static void getJSON(NSString *base, NSDictionary<NSString *, NSString *> *query,
         id root = !error && status < 400 && data.length ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
         id response = [root isKindOfClass:NSDictionary.class] ? root[@"response"] : nil;
         if (![response isKindOfClass:NSDictionary.class]) {
-            SGLog(@"meanings: %@ answered %ld, error %@", url.path, (long)status, error);
+            SGLog(@"meanings: %@ answered %ld, error %@", url.path, (long)status, SGErrorCode(error));
             response = nil;
         }
         dispatch_async(dispatch_get_main_queue(), ^{ done(response); });
@@ -94,11 +96,16 @@ static NSString *stringIn(id value) {
     return [value isKindOfClass:NSString.class] ? value : nil;
 }
 
+// Genius sends null for some flags, and NSNull has no boolValue.
+static BOOL truthy(id value) {
+    return [value respondsToSelector:@selector(boolValue)] && [value boolValue];
+}
+
 // By the annotation, not the referent: a referent the artist spoke to is "verified" as a whole, the
 // editors' annotations under it too.
 static SGLyricsMeaningAuthor authorOf(NSDictionary *annotation) {
     NSString *state = stringIn(annotation[@"state"]);
-    if ([annotation[@"verified"] boolValue] || [state isEqualToString:@"verified"]) return SGLyricsMeaningByArtist;
+    if (truthy(annotation[@"verified"]) || [state isEqualToString:@"verified"]) return SGLyricsMeaningByArtist;
     if ([state isEqualToString:@"accepted"]) return SGLyricsMeaningByEditors;
     return SGLyricsMeaningByCommunity;
 }
@@ -106,12 +113,12 @@ static SGLyricsMeaningAuthor authorOf(NSDictionary *annotation) {
 static void addMeanings(NSDictionary *response, NSMutableArray<SGLyricsMeaning *> *into) {
     id referents = response[@"referents"];
     for (NSDictionary *referent in [referents isKindOfClass:NSArray.class] ? referents : @[]) {
-        if (![referent isKindOfClass:NSDictionary.class] || [referent[@"is_description"] boolValue]) continue;
+        if (![referent isKindOfClass:NSDictionary.class] || truthy(referent[@"is_description"])) continue;
         NSString *fragment = stringIn(referent[@"fragment"]);
         id annotations = referent[@"annotations"];
         if (!fragment.length || ![annotations isKindOfClass:NSArray.class]) continue;
         for (NSDictionary *annotation in annotations) {
-            if (![annotation isKindOfClass:NSDictionary.class] || [annotation[@"deleted"] boolValue]) continue;
+            if (![annotation isKindOfClass:NSDictionary.class] || truthy(annotation[@"deleted"])) continue;
             if ([stringIn(annotation[@"state"]) isEqualToString:@"rejected"]) continue;
             id body = annotation[@"body"];
             NSString *text = [stringIn([body isKindOfClass:NSDictionary.class] ? body[@"plain"] : nil)
@@ -127,63 +134,65 @@ static void addMeanings(NSDictionary *response, NSMutableArray<SGLyricsMeaning *
     }
 }
 
-static void fetchReferents(NSNumber *song, NSUInteger page, NSMutableArray<SGLyricsMeaning *> *into, void (^done)(void)) {
+static void fetchReferents(NSNumber *song, NSUInteger page, NSMutableArray<SGLyricsMeaning *> *into, void (^done)(BOOL complete)) {
     getJSON(kReferents, @{@"song_id": song.stringValue, @"text_format": @"plain",
                           @"per_page": @(kPerPage).stringValue, @"page": @(page).stringValue}, ^(NSDictionary *response) {
         addMeanings(response, into);
         id next = response[@"next_page"];
         if ([next isKindOfClass:NSNumber.class] && page < kMostPages) fetchReferents(song, page + 1, into, done);
-        else done();
+        else done(response != nil);   // a failed page is asked again next time
     });
 }
 
 #pragma mark - asking once per track
 
-// Main queue only: every meaning Genius has for a track, empty for none.
-static NSMutableDictionary<NSString *, NSArray<SGLyricsMeaning *> *> *sg_meanings;
+// Main queue only: every meaning Genius has for a track, by its id and names, empty for none.
+static SGLRU<NSString *, NSArray<SGLyricsMeaning *> *> *sg_meanings;
 static NSMutableDictionary<NSString *, NSMutableArray *> *sg_waiting;
 
-static void answer(NSString *trackID, NSArray<SGLyricsMeaning *> *meanings, BOOL keep) {
-    if (keep) sg_meanings[trackID] = meanings;
-    NSArray *waiting = sg_waiting[trackID];
-    [sg_waiting removeObjectForKey:trackID];
+static void answer(NSString *key, NSArray<SGLyricsMeaning *> *meanings, BOOL keep) {
+    if (keep) [sg_meanings setObject:meanings forKey:key];
+    NSArray *waiting = sg_waiting[key];
+    [sg_waiting removeObjectForKey:key];
     for (void (^each)(NSArray<SGLyricsMeaning *> *) in waiting) each(meanings);
 }
 
 static void meaningsOf(NSString *trackID, void (^done)(NSArray<SGLyricsMeaning *> *meanings)) {
     if (!sg_meanings) {
-        sg_meanings = [NSMutableDictionary dictionary];
+        sg_meanings = [[SGLRU alloc] initWithLimit:kKeptTracks];
         sg_waiting = [NSMutableDictionary dictionary];
     }
-    NSArray<SGLyricsMeaning *> *known = sg_meanings[trackID];
-    if (known) {
-        done(known);
-        return;
-    }
-    if (sg_waiting[trackID]) {
-        [sg_waiting[trackID] addObject:[done copy]];
-        return;
-    }
-    sg_waiting[trackID] = [NSMutableArray arrayWithObject:[done copy]];
-
+    // Kept by the names too: Spotify can list a track under another version's until it plays (SGLyricsPlaying).
     SPTPlayerTrack *track = SGKaraokeTrackFor(trackID);
     NSString *title = track.trackTitle, *artist = track.artistName;
     // Not kept: the player may name the track later.
     if (!title.length || !artist.length) {
-        answer(trackID, @[], NO);
+        done(@[]);
         return;
     }
+    NSString *key = [NSString stringWithFormat:@"%@|%@|%@", trackID, title, artist];
+    NSArray<SGLyricsMeaning *> *known = [sg_meanings objectForKey:key];
+    if (known) {
+        done(known);
+        return;
+    }
+    if (sg_waiting[key]) {
+        [sg_waiting[key] addObject:[done copy]];
+        return;
+    }
+    sg_waiting[key] = [NSMutableArray arrayWithObject:[done copy]];
+
     getJSON(SGGeniusSearchURL, SGGeniusSearchQuery(title, artist), ^(NSDictionary *response) {
         NSNumber *song = SGGeniusSongIn(response, title, artist);
         if (!song) {
-            SGLog(@"meanings: no Genius song for %@ by %@", title, artist);
-            answer(trackID, @[], response != nil);   // a failed search is asked again next time
+            SGLog(@"meanings: no Genius song for %@ by %@", SGLogName(trackID, title), SGLogName(trackID, artist));
+            answer(key, @[], response != nil);   // a failed search is asked again next time
             return;
         }
         NSMutableArray<SGLyricsMeaning *> *meanings = [NSMutableArray array];
-        fetchReferents(song, 1, meanings, ^{
-            SGLog(@"meanings: Genius song %@ for %@ has %lu annotations", song, title, (unsigned long)meanings.count);
-            answer(trackID, meanings, YES);
+        fetchReferents(song, 1, meanings, ^(BOOL complete) {
+            SGLog(@"meanings: Genius song %@ for %@ has %lu annotations", song, SGLogName(trackID, title), (unsigned long)meanings.count);
+            answer(key, meanings, complete);
         });
     });
 }
@@ -231,8 +240,15 @@ void SGLyricsMeaningsFor(NSString *trackID, NSArray<SGKaraokeLine *> *lines,
     SGLyricsMeaningsLevel level = SGLyricsMeaningsShown();
     if (level == SGLyricsMeaningsOff || !trackID.length || !lines.count) return;
     meaningsOf(trackID, ^(NSArray<SGLyricsMeaning *> *meanings) {
-        NSDictionary *byLine = meanings.count ? matched(meanings, lines, level) : @{};
-        if (meanings.count) SGLog(@"meanings: %lu of %lu lines of %@ explained", (unsigned long)byLine.count, (unsigned long)lines.count, trackID);
-        done(byLine);
+        if (!meanings.count) {
+            done(@{});
+            return;
+        }
+        // Every annotation against every line, hundreds of each in a long song.
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            NSDictionary *byLine = matched(meanings, lines, level);
+            SGLog(@"meanings: %lu of %lu lines of %@ explained", (unsigned long)byLine.count, (unsigned long)lines.count, trackID);
+            dispatch_async(dispatch_get_main_queue(), ^{ done(byLine); });
+        });
     });
 }

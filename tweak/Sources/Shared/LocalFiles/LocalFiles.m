@@ -1,9 +1,9 @@
-// LocalFiles.h says what is kept and why the file is not written.
-//
 // Threading: the edits are read on whatever thread Spotify reads a track's metadata on, so the table is
 // swapped whole under a lock; they are written on the main thread.
 #import <os/lock.h>
+#import <stdatomic.h>
 #import "Core/SGCore.h"
+#import "Core/SGFileName.h"
 #import "LocalFiles.h"
 
 static NSString *const kLocalPrefix = @"spotify:local:";
@@ -14,6 +14,7 @@ NSNotificationName const SGLocalFileEditsDidChangeNotification = @"spotifyglass.
 
 static NSDictionary<NSString *, NSDictionary *> *sg_edits;
 static os_unfair_lock sg_lock = OS_UNFAIR_LOCK_INIT;
+static _Atomic BOOL sg_hasEdits;
 
 BOOL SGLocalFileIs(NSString *uri) {
     return [uri isKindOfClass:NSString.class] && [uri hasPrefix:kLocalPrefix];
@@ -22,9 +23,24 @@ BOOL SGLocalFileIs(NSString *uri) {
 static NSDictionary<NSString *, NSDictionary *> *allEdits(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        id stored = [NSUserDefaults.standardUserDefaults dictionaryForKey:SGKeyLocalFileEdits];
+        NSMutableDictionary *stored = [[NSUserDefaults.standardUserDefaults dictionaryForKey:SGKeyLocalFileEdits] mutableCopy];
+        // An edit of another shape, from a settings file made by hand, is left out.
+        for (NSString *uri in stored.allKeys) {
+            NSDictionary *edit = stored[uri];
+            BOOL fits = [edit isKindOfClass:NSDictionary.class];
+            for (NSString *field in fits ? edit : nil) fits = fits && ([field isEqualToString:@"number"] || [edit[field] isKindOfClass:NSString.class]);
+            // Settings brought to another install name a cover that stayed behind: the file's own shows again.
+            if (fits && edit[@"cover"] && ![NSFileManager.defaultManager fileExistsAtPath:SGLocalFileCoverPath(edit) ?: @""]) {
+                NSMutableDictionary *rest = [edit mutableCopy];
+                [rest removeObjectForKey:@"cover"];
+                stored[uri] = rest;
+                fits = rest.count > 0;
+            }
+            if (!fits) [stored removeObjectForKey:uri];
+        }
         os_unfair_lock_lock(&sg_lock);
-        sg_edits = [stored isKindOfClass:NSDictionary.class] ? stored : @{};
+        sg_edits = [stored copy] ?: @{};
+        atomic_store_explicit(&sg_hasEdits, sg_edits.count > 0, memory_order_release);
         os_unfair_lock_unlock(&sg_lock);
     });
     os_unfair_lock_lock(&sg_lock);
@@ -33,12 +49,22 @@ static NSDictionary<NSString *, NSDictionary *> *allEdits(void) {
     return edits;
 }
 
+BOOL SGHasLocalFileEdits(void) {
+    allEdits();
+    return atomic_load_explicit(&sg_hasEdits, memory_order_acquire);
+}
+
 static void storeEdits(NSDictionary<NSString *, NSDictionary *> *edits) {
     os_unfair_lock_lock(&sg_lock);
     sg_edits = [edits copy];
+    atomic_store_explicit(&sg_hasEdits, sg_edits.count > 0, memory_order_release);
     os_unfair_lock_unlock(&sg_lock);
     if (edits.count) [NSUserDefaults.standardUserDefaults setObject:edits forKey:SGKeyLocalFileEdits];
     else [NSUserDefaults.standardUserDefaults removeObjectForKey:SGKeyLocalFileEdits];
+}
+
+NSDictionary<NSString *, NSDictionary *> *SGLocalFileEditsTable(void) {
+    return allEdits();
 }
 
 NSDictionary<NSString *, id> *SGLocalFileEditFor(NSString *uri) {
@@ -103,7 +129,7 @@ NSString *SGLocalFileCoversDirectory(void) {
 
 NSString *SGLocalFileCoverPath(NSDictionary<NSString *, id> *edit) {
     NSString *name = edit[@"cover"];
-    return [name isKindOfClass:NSString.class] && name.length ? [SGLocalFileCoversDirectory() stringByAppendingPathComponent:name] : nil;
+    return SGIsFileName(name) ? [SGLocalFileCoversDirectory() stringByAppendingPathComponent:name] : nil;
 }
 
 static NSString *const kImagePrefix = @"spotify:localfileimage:";
@@ -126,11 +152,11 @@ NSString *SGLocalFileCoverInURL(NSString *url) {
     NSString *path = [url substringFromIndex:kImagePrefix.length].stringByRemovingPercentEncoding;
     NSString *directory = [SGLocalFileCoversDirectory() stringByAppendingString:@"/"];
     // Only a file of the covers' own, by its name alone, so no address reaches anything else.
-    if (![path hasPrefix:directory] || [path substringFromIndex:directory.length].pathComponents.count != 1) return nil;
+    if (![path hasPrefix:directory] || !SGIsFileName([path substringFromIndex:directory.length])) return nil;
     return path;
 }
 
-static NSString *writeCover(UIImage *image) {
+NSData *SGLocalFileCoverData(UIImage *image) {
     CGFloat scale = MIN(1, kCoverSide / MAX(image.size.width, image.size.height));
     CGSize size = CGSizeMake(round(image.size.width * scale), round(image.size.height * scale));
     UIGraphicsImageRendererFormat *format = [UIGraphicsImageRendererFormat preferredFormat];
@@ -139,12 +165,15 @@ static NSString *writeCover(UIImage *image) {
     UIImage *drawn = [[[UIGraphicsImageRenderer alloc] initWithSize:size format:format] imageWithActions:^(UIGraphicsImageRendererContext *context) {
         [image drawInRect:(CGRect){CGPointZero, size}];
     }];
-    NSData *data = UIImageJPEGRepresentation(drawn, 0.9);
+    return UIImageJPEGRepresentation(drawn, 0.9);
+}
+
+static NSString *writeCover(NSData *data) {
     NSString *name = [NSUUID.UUID.UUIDString stringByAppendingPathExtension:@"jpg"];
     NSError *error = nil;
     [NSFileManager.defaultManager createDirectoryAtPath:SGLocalFileCoversDirectory() withIntermediateDirectories:YES attributes:nil error:&error];
-    if (!data || ![data writeToFile:[SGLocalFileCoversDirectory() stringByAppendingPathComponent:name] options:NSDataWritingAtomic error:&error]) {
-        SGLog(@"local files: the cover was not written: %@", error);
+    if (![data writeToFile:[SGLocalFileCoversDirectory() stringByAppendingPathComponent:name] options:NSDataWritingAtomic error:&error]) {
+        SGLog(@"local files: the cover was not written: %@ %ld", error.domain, (long)error.code);
         return nil;
     }
     return name;
@@ -154,8 +183,10 @@ static void changed(NSString *uri) {
     [NSNotificationCenter.defaultCenter postNotificationName:SGLocalFileEditsDidChangeNotification object:uri];
 }
 
-void SGLocalFileSaveEdit(NSString *uri, NSDictionary<NSString *, NSString *> *names, UIImage *cover, BOOL keepCover) {
-    if (!SGLocalFileIs(uri)) return;
+BOOL SGLocalFileSaveEdit(NSString *uri, NSDictionary<NSString *, NSString *> *names, NSData *cover, BOOL keepCover) {
+    if (!SGLocalFileIs(uri)) return YES;
+    NSString *newCover = cover ? writeCover(cover) : nil;
+    if (cover && !newCover) return NO;
     NSDictionary *tags = SGLocalFileTags(uri), *old = SGLocalFileEditFor(uri);
     NSMutableDictionary<NSString *, id> *edit = [NSMutableDictionary dictionary];
     for (NSString *field in @[@"title", @"artist", @"album"]) {
@@ -163,7 +194,6 @@ void SGLocalFileSaveEdit(NSString *uri, NSDictionary<NSString *, NSString *> *na
         if (name.length && ![name isEqualToString:tags[field]]) edit[field] = name;
     }
     NSString *oldCover = SGLocalFileCoverPath(old);
-    NSString *newCover = cover ? writeCover(cover) : nil;
     if (newCover) edit[@"cover"] = newCover;
     else if (keepCover && oldCover) edit[@"cover"] = old[@"cover"];
     if (oldCover && ![edit[@"cover"] isEqual:old[@"cover"]]) [NSFileManager.defaultManager removeItemAtPath:oldCover error:nil];
@@ -185,6 +215,7 @@ void SGLocalFileSaveEdit(NSString *uri, NSDictionary<NSString *, NSString *> *na
         [edits removeObjectForKey:uri];
     }
     storeEdits(edits);
-    SGLog(@"local files: %@ %@", uri, edit.count ? [NSString stringWithFormat:@"edited: %@", edit] : @"back to its own tags");
+    SGLog(@"local files: a track %@", edit.count ? named ? @"has names of the user's" : @"has a cover of the user's" : @"back to its own tags");
     changed(uri);
+    return YES;
 }

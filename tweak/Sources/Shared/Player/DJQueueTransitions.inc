@@ -13,9 +13,9 @@ static void freeStuckVoiceCell(void) {
         if ([scene isKindOfClass:UIWindowScene.class]) [windows addObjectsFromArray:((UIWindowScene *)scene).windows];
     }
     for (UIWindow *window in windows) {
-        UIView *list = descendant(window, ^BOOL(UIView *view) { return [NSStringFromClass(view.class) hasSuffix:@"AccessibleCollectionView"]; });
+        UIView *list = descendant(window, ^BOOL(UIView *view) { return SGClassEndsWith(view.class, @"AccessibleCollectionView"); });
         UIView *voice = list ? descendant(list, ^BOOL(UIView *view) {
-            return [NSStringFromClass(view.class) hasSuffix:@"DJMContentLayerCell"] && !view.hidden && view.alpha > 0.01;
+            return SGClassEndsWith(view.class, @"DJMContentLayerCell") && !view.hidden && view.alpha > 0.01;
         }) : nil;
         if (!voice || ![list isKindOfClass:UICollectionView.class]) continue;
         SGLog(@"queue: the DJ's voice cell still shows on %@, the cover list is reloaded", uri);
@@ -33,16 +33,16 @@ static void drawVoiceCircle(void) {
     for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
         if (![scene isKindOfClass:UIWindowScene.class]) continue;
         for (UIWindow *window in ((UIWindowScene *)scene).windows) {
-            UIView *list = descendant(window, ^BOOL(UIView *view) { return [NSStringFromClass(view.class) hasSuffix:@"AccessibleCollectionView"]; });
+            UIView *list = descendant(window, ^BOOL(UIView *view) { return SGClassEndsWith(view.class, @"AccessibleCollectionView"); });
             if (![list isKindOfClass:UICollectionView.class]) continue;
             UICollectionView *collection = (UICollectionView *)list;
             CGFloat x = collection.contentOffset.x;
             UIView *cell = nil;
             for (UIView *view in collection.subviews) {
-                if ([NSStringFromClass(view.class) hasSuffix:@"DJMContentLayerCell"] && !view.hidden && fabs(view.frame.origin.x - x) < 1) { cell = view; break; }
+                if (SGClassEndsWith(view.class, @"DJMContentLayerCell") && !view.hidden && fabs(view.frame.origin.x - x) < 1) { cell = view; break; }
             }
             if (!cell) continue;
-            UIView *circle = descendant(cell, ^BOOL(UIView *view) { return [NSStringFromClass(view.class) hasSuffix:@"VisualizationView"] && !view.hidden && view.alpha > 0.01; });
+            UIView *circle = descendant(cell, ^BOOL(UIView *view) { return SGClassEndsWith(view.class, @"VisualizationView") && !view.hidden && view.alpha > 0.01; });
             if (circle) continue;
             SGLog(@"queue: the DJ's voice cell has no circle, the cover list is reloaded");
             [collection reloadData];
@@ -155,6 +155,7 @@ static void pollNextSegmentSkip(NSTimer *timer) {
         endNextSegmentSkip(NO, @"DJ didn't load another segment. Try again.", NO);
         return;
     }
+    if (!sNextSegmentRemote) SGPlayerSetDJTransitionMuted(YES);   // again: the mute ends by itself before kNextSegmentTimeout
     if (!sNextSegmentAnchorSent) {
         // The pause acknowledgement must arrive before a targeted skip: skip
         // commands can resume audio before a second pause has been accepted.
@@ -281,6 +282,7 @@ static void skipToNextDJSegment(void) {
     SGLog(@"queue: Next DJ Set in %@ skip mode: moving across the segment without sending a request",
           remote ? @"Connect" : @"local");
     if (!remote && !state.isPaused) pauseForDJTransition((id<SPTPlayer>)queuePlayer());
+    // timer: exact (a 0.1 s poll for the next DJ segment, which the user waits on; it ends when it plays or after kNextSegmentTimeout)
     sNextSegmentTimer = [NSTimer timerWithTimeInterval:0.1 repeats:YES block:^(NSTimer *timer) {
         pollNextSegmentSkip(timer);
     }];
@@ -551,7 +553,7 @@ static void holdAtEnd(void) {
     id<SPTPlayer> player = (id<SPTPlayer>)queuePlayer();
     NSString *from = trackKey(state.track);
     SGLog(@"queue: the player is at the end of the segment's last item %@ and the next segment has not come: paused until it does",
-          state.track.trackTitle ?: SGURIString(state.track.URI));
+          SGTrackLogName(state.track));
     pauseForDJTransition(player);
     __block int tries = 0;
     __block void (^poll)(void);
@@ -682,28 +684,35 @@ static void handOver(void) {
     if (atSegmentEnd(state)) { holdAtEnd(); return; }
     SPTPlayerTrack *to = skipPastSpent(state);
     if (to) {
-        SGLog(@"queue: %@ is about to end and the core's next was removed or played: on to %@ [%@] in one skip", state.track.trackTitle,
-              to.trackTitle ?: SGURIString(to.URI), to.UID);
+        SGLog(@"queue: %@ is about to end and the core's next was removed or played: on to %@ [%@] in one skip", SGTrackLogName(state.track),
+              SGTrackLogName(to), to.UID);
         skipForward(to);
     }
 }
 
-// Looked at again whenever the player comes to a track, plays or pauses; while nothing of the segment is left, the time to
-// the track's end is watched (a seek tells the state's observers nothing).
+// Watches for the end of the track while the session plays. Every report of the player asks again (DJQueueHistory.inc),
+// so a seek brings the look forward and playing on after a pause starts it. The speed slider tells nobody, so
+// the wait allows for twice the speed. Near the end it looks every quarter second: future and order reports may arrive late.
 static void scheduleHandOver(void) {
-    if (!sDJActive || !isDJSession(SGPlayerState())) {
+    SPTPlayerState *state = SGPlayerState();
+    if (!sDJActive || !isDJSession(state) || state.isPaused) {
         [sHandOverTimer invalidate]; sHandOverTimer = nil;
         return;
     }
-    if (sHandOverTimer.isValid) return;
-    // Future/order reports may arrive after the track callback. Keep watching the
-    // session, rather than disabling the only clock check on a transient snapshot.
-    sHandOverTimer = [NSTimer scheduledTimerWithTimeInterval:0.25 repeats:YES block:^(NSTimer *timer) {
+    double fastest = 2 * MAX(state.playbackSpeed, 1);
+    double left = state.duration > 0 ? (state.duration - state.position) / fastest - kHandOverLead : 0;
+    // With the tolerance, a fifth, still short of that moment.
+    NSTimeInterval wait = MAX(left * 0.8, 0.25);
+    // Reports close together never put the look off.
+    if (sHandOverTimer.isValid && sHandOverTimer.fireDate.timeIntervalSinceNow <= wait) return;
+    [sHandOverTimer invalidate];
+    sHandOverTimer = [NSTimer scheduledTimerWithTimeInterval:wait repeats:NO block:^(NSTimer *timer) {
+        sHandOverTimer = nil;
         SPTPlayerState *now = SGPlayerState();
-        if (!sDJActive || !isDJSession(now)) { [timer invalidate]; if (sHandOverTimer == timer) sHandOverTimer = nil; return; }
-        if (sPickingSegment || sHandingOver || now.isPaused || now.duration <= 0) return;
         double speed = now.playbackSpeed > 0 ? now.playbackSpeed : 1;
-        if ((now.duration - now.position) / speed > kHandOverLead) return;
-        if (needsHandOver(now)) handOver();
+        if (sDJActive && isDJSession(now) && !sPickingSegment && !sHandingOver && !now.isPaused && now.duration > 0 &&
+            (now.duration - now.position) / speed <= kHandOverLead && needsHandOver(now)) handOver();
+        scheduleHandOver();
     }];
+    sHandOverTimer.tolerance = wait / 5;
 }

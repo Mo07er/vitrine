@@ -1,5 +1,6 @@
 #import <Foundation/Foundation.h>
 #import "Shared/AlbumQueue/AlbumQueue.h"
+#import "Shared/SpotifyMetadata/SGAlbumTracks.h"
 static int checks;
 static void check(BOOL ok, NSString *name) {
     checks++;
@@ -12,7 +13,7 @@ int main(void) { @autoreleasepool {
     NSDictionary *(^page)(NSArray *) = ^NSDictionary *(NSArray *tracks) { return @{@"tracks":tracks}; };
     NSDictionary *ta = @{@"uri":a}, *tb = @{@"uri":b};
     NSString *error = @"stale";
-    NSArray *result = SGAlbumQueueTrackURIs(context(@[page(@[ta,tb]),page(@[ta])]), album, &error);
+    NSArray *result = SGAlbumTracksIn(context(@[page(@[ta,tb]),page(@[ta])]), album, &error);
     check([result isEqual:@[a,b,a]] && error == nil, @"disc/page order and repeated tracks survive");
     check(SGAlbumQueueIsAlbumURI(album), @"valid album identity");
     check(!SGAlbumQueueIsAlbumURI(a), @"a track is not an album");
@@ -28,8 +29,19 @@ int main(void) { @autoreleasepool {
     ];
     for (id value in bad) {
         error = nil;
-        check(SGAlbumQueueTrackURIs(value, album, &error) == nil && error.length > 0, @"incomplete or malformed context submits no tracks");
+        check(SGAlbumTracksIn(value, album, &error) == nil && error.length > 0, @"incomplete or malformed context submits no tracks");
     }
-    check(SGAlbumQueueTrackURIs(context(@[page(@[ta])]), @"not-an-album", NULL) == nil, @"invalid request identity rejected");
+    check(SGAlbumTracksIn(context(@[page(@[ta])]), @"not-an-album", NULL) == nil, @"invalid request identity rejected");
+    // A long playlist's next page: on Spotify's own host or not at all, as the request carries the sign-in headers.
+    NSString *there = @"https://spclient.wg.spotify.com/context-resolve/v1/x?page=2";
+    for (NSString *next in @[there, @"hm://context-resolve/v1/x?page=2", @"/context-resolve/v1/x?page=2", @"context-resolve/v1/x?page=2"])
+        check([SGContextPageURL(next).absoluteString isEqual:there], next);
+    for (NSString *next in @[@"https://example.com/x", @"http://spclient.wg.spotify.com/x", @"//example.com/x", @"hm:///example.com/x",
+                             @"https://spclient.wg.spotify.com.example.com/x", @"https://spclient.wg.spotify.com@example.com/x",
+                             @"https://spclient.wg.spotify.com:8443/x", @"file:///x"])
+        check(SGContextPageURL(next) == nil, next);
+    check([SGContextPagesIn(context(@[page(@[ta]), NSNull.null, page(@[tb])])) isEqual:(@[page(@[ta]), page(@[tb])])], @"a context's pages");
+    check([SGContextPagesIn(page(@[ta])) isEqual:@[page(@[ta])]], @"a page answered alone");
+    check(!SGContextPagesIn(@{}) && !SGContextPagesIn(@[]) && !SGContextPagesIn(nil), @"no pages");
     NSLog(@"%d album context checks passed", checks);
 } return 0; }

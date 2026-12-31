@@ -1,16 +1,18 @@
-// Core SponsorBlock skipper conforming to SGPlayerStateObserver.
 // Ported from EeveeSpotify Reincarnated (GPL-3.0).
 #import "SGSponsorBlockSkipper.h"
 #import "SGSponsorBlockAPI.h"
 #import "SGSponsorBlockToast.h"
 #import "SGSponsorBlockOverlay.h"
+#import "SGSponsorBlockEditor.h"
 #import "Core/SGCore.h"
 #import "Shared/Lyrics/Lyrics.h"
 #import "Shared/Player/PlayerState.h"
+#import "Shared/Player/SleepTimer.h"
 #import <QuartzCore/QuartzCore.h>
 
 @interface SGSponsorBlockSkipper ()
 - (void)preferencesDidChange;
+- (void)reload;
 - (void)promptDurationSettingDidIncrease;
 @end
 
@@ -28,6 +30,7 @@
     NSMutableDictionary<NSString *, NSArray<NSString *> *> *_chainedUUIDsByUUID;
     SGSponsorBlockSegment *_activePromptSegment;
     BOOL _fetchInFlight;
+    BOOL _usesSaved;   // _currentSegments are an earlier play's, and the server is still to be asked
     NSUInteger _fetchGeneration;
     BOOL _eeveeChecked;
     BOOL _eeveeActive;
@@ -160,13 +163,58 @@ static NSArray<NSString *> *enabledCategories(void) {
     return cats;
 }
 
-static void performSeek(double targetSec) {
+// What a fetch's empty and failed results are remembered under: the episode and the categories asked for.
+static NSString *episodeKeyFor(NSString *episodeID, NSArray<NSString *> *cats) {
+    return [NSString stringWithFormat:@"%@|%@", episodeID, [cats componentsJoinedByString:@","]];
+}
+
+// A stalled player still says it is playing, at speed 0 with the position held; advancing the estimate through a
+// stall would read its end as a seek back.
+static BOOL positionAdvances(SPTPlayerState *state) {
+    return state.isPlaying && !state.isPaused && !([state respondsToSelector:@selector(playbackSpeed)] && state.playbackSpeed == 0);
+}
+
+// The banner's vote button, only while submitting and voting is on.
+static void (^voteHandler(SGSponsorBlockSegment *segment))(void) {
+    if (!SGSponsorBlockContributeAvailable()) return nil;
+    return ^{ SGSponsorBlockShowVote(segment); };
+}
+
+void SGSponsorBlockSeek(double targetSec) {
     id player = SGPlayer() ?: SGKaraokePlayer();
     if (player && [player respondsToSelector:@selector(seekTo:)]) {
         [(id<SPTPlayer>)player seekTo:targetSec];
     } else {
         SGKaraokeSeek((NSInteger)llround(targetSec * 1000.0));
     }
+}
+
+double SGSponsorBlockStepBack(double from, double to) {
+    return SGFlag(SGKeySponsorBlockEnabled, NO) ? [SGSponsorBlockSkipper.sharedSkipper stepBackFrom:from to:to] : to;
+}
+
+- (double)stepBackFrom:(double)from to:(double)to {
+    if ([self eeveeSponsorBlockActive]) return to;
+    if (_pendingSeekSegmentUUID && [self hasActivePendingSeekAt:CACurrentMediaTime()]) return from;   // skipping already
+    BOOL respectManual = SGSponsorBlockSubSwitchEnabled(SGKeySponsorBlockRespectManual);
+    for (SGSponsorBlockSegment *seg in _currentSegments) {
+        if (respectManual && [_dismissedUUIDs containsObject:seg.uuid]) continue;   // it would not be skipped again
+        if (seg.end > to && seg.end <= from && [seg.actionType isEqualToString:@"skip"] && seg.duration >= SGSponsorBlockMinDuration()
+            && ![_playthroughAllowed containsObject:seg.uuid] && SGSponsorBlockCategoryBehavior(seg.category) == SGSponsorBlockBehaviorSkip) to = seg.end;
+    }
+    if (to > from - 1) return from;
+    CFTimeInterval now = CACurrentMediaTime();
+    [self clearPendingSeekState];
+    _hasPreSeekPosition = YES;
+    _preSeekPosition = from;
+    _preSeekStamp = now;
+    _hasPendingSeek = YES;
+    _pendingSeekTarget = to;
+    _pendingSeekDeadline = now + 2.5;
+    _lastSeekStamp = now;
+    _lastPosition = from;
+    _lastPositionStamp = now;
+    return to;
 }
 
 - (double)estimatedPositionAt:(CFTimeInterval)now {
@@ -200,6 +248,8 @@ static void performSeek(double targetSec) {
     NSTimeInterval minDuration = SGSponsorBlockMinDuration();
     BOOL respectManual = SGSponsorBlockSubSwitchEnabled(SGKeySponsorBlockRespectManual);
     double minDelay = -1.0;
+    BOOL background = UIApplication.sharedApplication.applicationState == UIApplicationStateBackground;
+    BOOL promptShowing = [SGSponsorBlockToast isPresentingPromptForSegment:_activePromptSegment];
 
     if (_activePromptSegment) {
         double delta = _activePromptSegment.end - pos;
@@ -216,7 +266,8 @@ static void performSeek(double targetSec) {
 
         BOOL manualDismissed = (respectManual && [_dismissedUUIDs containsObject:seg.uuid]);
         BOOL wantsAutoSkip = (beh == SGSponsorBlockBehaviorSkip && !manualDismissed);
-        BOOL wantsPrompt = (beh == SGSponsorBlockBehaviorPrompt || manualDismissed) && ![_promptedUUIDs containsObject:seg.uuid];
+        // No prompt is shown in the background (didBecomeActive looks again), so none is waited for there.
+        BOOL wantsPrompt = !background && (beh == SGSponsorBlockBehaviorPrompt || manualDismissed) && ![_promptedUUIDs containsObject:seg.uuid];
 
         if (pos >= seg.start && pos < seg.end) {
             double remaining = seg.end - pos;
@@ -229,7 +280,10 @@ static void performSeek(double targetSec) {
                     return 0.0;
                 }
             } else if (wantsPrompt && remaining >= 1.0) {
-                if ([SGSponsorBlockToast isPresentingUndoToast] && _lastSeekStamp > 0) {
+                if (promptShowing) {
+                    // checkAndSkip waits for the prompt on screen to go before it shows this one.
+                    if (minDelay < 0.0 || 0.5 < minDelay) minDelay = 0.5;
+                } else if ([SGSponsorBlockToast isPresentingUndoToast] && _lastSeekStamp > 0) {
                     NSTimeInterval grace = MIN(4.0, MAX(1.5, remaining - 2.0));
                     NSTimeInterval graceRemaining = grace - (now - _lastSeekStamp);
                     if (graceRemaining > 0.0) {
@@ -308,7 +362,7 @@ static void performSeek(double targetSec) {
     if (isfinite(live.duration) && live.duration > 0) {
         _episodeDuration = live.duration;
     }
-    _isPlaying = live.isPlaying && !live.isPaused;
+    _isPlaying = positionAdvances(live);
     _isLoading = NO;
     return YES;
 }
@@ -340,6 +394,7 @@ static void performSeek(double targetSec) {
     _loadedCategories = @[];
     _fetchingCategories = @[];
     _fetchInFlight = NO;
+    _usesSaved = NO;
     _fetchGeneration++;
     [_playthroughAllowed removeAllObjects];
     [_dismissedUUIDs removeAllObjects];
@@ -399,7 +454,7 @@ static void performSeek(double targetSec) {
         NSSet<NSString *> *wantedSet = [NSSet setWithArray:cats];
         NSSet<NSString *> *coveredSet = [NSSet setWithArray:self->_fetchInFlight ? self->_fetchingCategories : self->_loadedCategories];
         if (!coveredSet.count || ![wantedSet isSubsetOfSet:coveredSet]) {
-            NSString *episodeKey = [NSString stringWithFormat:@"%@|%@", episodeID, [cats componentsJoinedByString:@","]];
+            NSString *episodeKey = episodeKeyFor(episodeID, cats);
             self->_currentSegments = @[];
             self->_loadedCategories = @[];
             [self fetchSegmentsForEpisode:episodeID categories:cats episodeKey:episodeKey];
@@ -419,6 +474,15 @@ static void performSeek(double targetSec) {
     };
     if (NSThread.isMainThread) work();
     else dispatch_async(dispatch_get_main_queue(), work);
+}
+
+- (void)reload {
+    [SGSponsorBlockAPI forgetCachedSegments];
+    [_emptyEpisodeKeys removeAllObjects];
+    [_failedEpisodeTimes removeAllObjects];
+    _loadedCategories = @[];
+    _fetchInFlight = NO;   // what is still on its way was asked before, maybe of another server
+    [self preferencesDidChange];
 }
 
 - (void)promptDurationSettingDidIncrease {
@@ -461,21 +525,21 @@ static void performSeek(double targetSec) {
     }
 
     BOOL isLoading = [state respondsToSelector:@selector(isLoading)] && state.isLoading;
-    BOOL isPlaying = state.isPlaying && !state.isPaused;
+    BOOL isPlaying = positionAdvances(state);
     double rawPos = state.isPaused ? state.positionAsOfTimestamp : state.position;
     double pos = (isfinite(rawPos) && rawPos >= 0) ? rawPos : 0.0;
     double speed = ([state respondsToSelector:@selector(playbackSpeed)] && state.playbackSpeed > 0) ? state.playbackSpeed : 1.0;
     CFTimeInterval now = CACurrentMediaTime();
 
-    NSArray<NSString *> *cats = enabledCategories();
-    NSString *episodeKey = [NSString stringWithFormat:@"%@|%@", episodeID, [cats componentsJoinedByString:@","]];
-
+    // The categories and the episode key are built only where a fetch can start: this runs for every report.
     BOOL isNewEpisode = ![episodeID isEqualToString:_currentEpisodeID];
     if (isNewEpisode) {
         [self resetPerEpisodeState];
         _currentEpisodeID = episodeID;
         _episodeDuration = (isfinite(state.duration) && state.duration > 0) ? state.duration : 0;
         _isLoading = isLoading;
+        NSArray<NSString *> *cats = enabledCategories();
+        NSString *episodeKey = episodeKeyFor(episodeID, cats);
         [self fetchSegmentsForEpisode:episodeID categories:cats episodeKey:episodeKey];
     }
 
@@ -524,7 +588,8 @@ static void performSeek(double targetSec) {
         double elapsed = (!firstStateForEpisode && _isPlaying) ? (now - _lastPositionStamp) : 0.0;
         double expected = _lastPosition + elapsed * _playbackSpeed;
         double delta = pos - expected;
-        isManualSeek = (!firstStateForEpisode && fabs(delta) > 2.0);
+        // Two seconds of listening: Trim silence moves the position on by up to 1.8 s between two reports.
+        isManualSeek = (!firstStateForEpisode && fabs(delta) > 2.0 * MAX(1.0, _playbackSpeed));
     }
 
     if (seekTimedOut) {
@@ -570,7 +635,9 @@ static void performSeek(double targetSec) {
         }
     }
 
-    if (!isNewEpisode && _currentSegments.count == 0 && !_fetchInFlight && cats.count > 0) {
+    NSArray<NSString *> *cats = !isNewEpisode && (_currentSegments.count == 0 || _usesSaved) && !_fetchInFlight ? enabledCategories() : nil;
+    if (cats.count > 0) {
+        NSString *episodeKey = episodeKeyFor(episodeID, cats);
         BOOL alreadyCovered = (_loadedCategories.count > 0 &&
                                [[NSSet setWithArray:cats] isSubsetOfSet:[NSSet setWithArray:_loadedCategories]]);
         if (!alreadyCovered && ![_emptyEpisodeKeys containsObject:episodeKey]) {
@@ -612,7 +679,17 @@ static void performSeek(double targetSec) {
     _fetchInFlight = YES;
     _fetchingCategories = [cats copy];
     __weak typeof(self) weakSelf = self;
-    [SGSponsorBlockAPI fetchSegmentsForEpisode:episodeID categories:cats completion:^(NSArray<SGSponsorBlockSegment *> *segments, NSError *error) {
+    // Those of an earlier play skip until the server answers, and while it cannot be reached.
+    [SGSponsorBlockAPI savedSegmentsForEpisode:episodeID categories:cats completion:^(NSArray<SGSponsorBlockSegment *> *segments) {
+        __strong typeof(weakSelf) self = weakSelf;
+        if (!self || !segments.count || self->_currentSegments.count || self->_fetchGeneration != gen || ![self->_currentEpisodeID isEqualToString:episodeID]) return;
+        // The server may have failed already. Its answer stands over the saved ones.
+        if (!self->_fetchInFlight && !self->_failedEpisodeTimes[episodeKey]) return;
+        SGLog(@"sponsorblock: %lu saved segments", (unsigned long)segments.count);
+        self->_usesSaved = YES;
+        [self useSegments:segments];
+    }];
+    [SGSponsorBlockAPI fetchSegmentsForEpisode:episodeID categories:cats actionTypes:nil completion:^(NSArray<SGSponsorBlockSegment *> *segments, NSError *error) {
         __strong typeof(weakSelf) self = weakSelf;
         if (!self) return;
         if (self->_fetchGeneration != gen || ![self->_currentEpisodeID isEqualToString:episodeID]) return;
@@ -621,34 +698,53 @@ static void performSeek(double targetSec) {
 
         if (error) {
             self->_loadedCategories = @[];
-            self->_currentSegments = @[];
             self->_failedEpisodeTimes[episodeKey] = @(CACurrentMediaTime());
+            if (self->_currentSegments.count) return;   // the saved ones
             [self stopPolling];
             [SGSponsorBlockOverlay refreshAll];
             return;
         }
         [self->_failedEpisodeTimes removeObjectForKey:episodeKey];
         self->_loadedCategories = cats;
-        self->_currentSegments = segments ?: @[];
-        [SGSponsorBlockOverlay refreshAll];
-        if (self->_currentSegments.count == 0) {
+        // Whether the user resumed inside a segment is checked again for the ones the saved did not have.
+        if (self->_usesSaved) self->_checkedInitialResume = NO;
+        self->_usesSaved = NO;
+        if (!segments.count) {
+            self->_currentSegments = @[];
+            [SGSponsorBlockOverlay refreshAll];
             [self->_emptyEpisodeKeys addObject:episodeKey];
             [self stopPolling];
-            return;
+            [self dropPromptOfNoSegment];
+        } else {
+            [self useSegments:segments];
         }
-
-        CFTimeInterval now = CACurrentMediaTime();
-        if (![self syncFromLivePlayerForEpisode:episodeID at:now]) return;
-        if (self->_isLoading || self->_lastPositionStamp == 0) return;
-
-        double est = [self estimatedPositionAt:now];
-        [self checkInitialResumeAtPosition:est];
-        [self reconcileSegmentsAtPosition:est];
-        if (self->_isPlaying) {
-            [self startPolling];
-        }
-        [self checkAndSkipAtPosition:est];
     }];
+}
+
+// A saved segment that the server no longer has takes its banner with it.
+- (void)dropPromptOfNoSegment {
+    SGSponsorBlockSegment *prompted = _activePromptSegment;
+    if (!prompted) return;
+    for (SGSponsorBlockSegment *segment in _currentSegments) if ([segment.uuid isEqualToString:prompted.uuid]) return;
+    _activePromptSegment = nil;
+    [SGSponsorBlockToast dismissIfPromptForSegment:prompted];
+}
+
+- (void)useSegments:(NSArray<SGSponsorBlockSegment *> *)segments {
+    _currentSegments = segments;
+    [self dropPromptOfNoSegment];
+    [SGSponsorBlockOverlay refreshAll];
+    CFTimeInterval now = CACurrentMediaTime();
+    if (![self syncFromLivePlayerForEpisode:_currentEpisodeID at:now]) return;
+    if (_isLoading || _lastPositionStamp == 0) return;
+
+    double est = [self estimatedPositionAt:now];
+    [self checkInitialResumeAtPosition:est];
+    [self reconcileSegmentsAtPosition:est];
+    if (_isPlaying) {
+        [self startPolling];
+    }
+    [self checkAndSkipAtPosition:est];
 }
 
 - (void)startPolling {
@@ -805,7 +901,8 @@ static void performSeek(double targetSec) {
     else [_chainedUUIDsByUUID removeObjectForKey:seg.uuid];
     SGRecordSponsorBlockSkip(skippedDuration);
 
-    performSeek(target);
+    SGSleepTimerNoteSkip();
+    SGSponsorBlockSeek(target);
     if (_isPlaying && _currentSegments.count > 0) {
         [self startPolling];
     }
@@ -819,7 +916,7 @@ static void performSeek(double targetSec) {
             __weak typeof(self) weakSelf = self;
             [SGSponsorBlockToast showWithCategory:seg.category duration:skippedDuration undoHandler:^{
                 [weakSelf undoSkipForSegment:seg];
-            }];
+            } voteHandler:voteHandler(seg)];
         }
     }
 }
@@ -882,7 +979,7 @@ static void performSeek(double targetSec) {
                                             remaining:remaining
                                           skipHandler:^{
                 [weakSelf userDidAcceptSkipPromptForSegment:seg];
-            }];
+            } voteHandler:voteHandler(seg)];
             if ([SGSponsorBlockToast isPresentingPromptForSegment:seg]) {
                 [_promptedUUIDs addObject:seg.uuid];
                 for (SGSponsorBlockSegment *nested in _currentSegments) {
@@ -913,7 +1010,8 @@ static void performSeek(double targetSec) {
 }
 
 - (void)undoSkipForSegment:(SGSponsorBlockSegment *)seg {
-    if (!seg || !_currentEpisodeID || ![_currentSegments containsObject:seg]) return;
+    // Skipped in this episode, though the server may have dropped the segment since.
+    if (!seg || !_currentEpisodeID || !(_recordedDurationByUUID[seg.uuid] || [_currentSegments containsObject:seg])) return;
     CFTimeInterval now = CACurrentMediaTime();
     double currentPos = [self estimatedPositionAt:now];
     [_playthroughAllowed addObject:seg.uuid];
@@ -938,7 +1036,7 @@ static void performSeek(double targetSec) {
     [_recordedDurationByUUID removeObjectForKey:seg.uuid];
     SGUndoRecordSponsorBlockSkip(recorded ? recorded.doubleValue : seg.duration);
 
-    performSeek(target);
+    SGSponsorBlockSeek(target);
     if (_isPlaying && _currentSegments.count > 0) {
         [self startPolling];
     }
@@ -1004,6 +1102,10 @@ void SGSetSponsorBlockPromptDuration(NSTimeInterval duration) {
 
 void SGSponsorBlockStart(void) {
     [[SGSponsorBlockSkipper sharedSkipper] start];
+}
+
+void SGSponsorBlockReload(void) {
+    [[SGSponsorBlockSkipper sharedSkipper] reload];
 }
 
 void SGSponsorBlockPreferencesDidChange(void) {

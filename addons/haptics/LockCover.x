@@ -121,17 +121,17 @@ static BOOL copyRegularFile(NSURL *source, NSURL *target, off_t most) {
     return done && copied > 0;
 }
 
-// Each new song's none: a copy that ends after it was posted is dropped, so a fast skip never shows the last song's
-// clip or lyrics on the new one.
-static atomic_uint sg_shareRun;
+// Each new song's clip and lyrics, counted apart as they come: a copy that ends after its own was counted on is dropped, so
+// a fast skip never shows the last song's clip or lyrics on the new one, and a clip's none leaves the lyrics' copy alone.
+static atomic_uint sg_clipRun, sg_lyricsRun;
 
 // A file of Spotify's caches into the jailbreak's shared caches, for MediaRemoteUI: copied beside it and moved over the
 // last one, so a reader of the last one keeps its own file; `shared` posted once it is there. Any process can post the
 // notification that starts it, so it is taken from Spotify alone (MediaRemoteUI's still cover is Spotify's alone too),
 // off SpringBoard's main thread, as the copy crosses volumes, and only a regular file of at most `most` bytes.
-static void share(NSString *name, NSString *sharedPath, const char *shared, off_t most) {
+static void share(NSString *name, NSString *sharedPath, const char *shared, off_t most, atomic_uint *runs) {
     if (!sg_getApp) return;
-    unsigned run = atomic_load(&sg_shareRun);
+    unsigned run = atomic_load(runs);
     static dispatch_queue_t queue;
     static dispatch_once_t once;
     dispatch_once(&once, ^{ queue = dispatch_queue_create("com.vitrine.addon.share", DISPATCH_QUEUE_SERIAL); });
@@ -151,7 +151,7 @@ static void share(NSString *name, NSString *sharedPath, const char *shared, off_
             NSLog(@"[vitrine-addon] no %@ to take from Spotify", name);
             return;
         }
-        if (atomic_load(&sg_shareRun) != run) {
+        if (atomic_load(runs) != run) {
             [files removeItemAtURL:staging error:nil];
             return;
         }
@@ -161,7 +161,7 @@ static void share(NSString *name, NSString *sharedPath, const char *shared, off_
             NSLog(@"[vitrine-addon] %@ not shared: %@", name, error.localizedDescription);
             return;
         }
-        if (atomic_load(&sg_shareRun) == run) notify_post(shared);
+        if (atomic_load(runs) == run) notify_post(shared);
     });
 }
 
@@ -214,7 +214,6 @@ static SGLockGestureAreaState sg_area;
     return NO;
 }
 
-// A player or a notification over the band is the list's.
 - (BOOL)pointInside:(CGPoint)point withEvent:(UIEvent *)event {
     return [super pointInside:point withEvent:event] && ![self platterAt:point withEvent:event];
 }
@@ -242,7 +241,6 @@ static void tell(const char *name, int *token, uint64_t state) {
 
 static SGVLockTouchCatcher *sg_catcher;
 
-// The catcher where the lyrics are while MediaRemoteUI shows the large cover, gone when it does not.
 static void placeCatcher(void) {
     UIView *sheet = sg_sheet;
     BOOL wanted = sg_coverShowing && sheet.window && sg_area.lyricsShown && sg_area.lyricsBottom > sg_area.lyricsTop;
@@ -290,12 +288,16 @@ static void tellPicked(void) {
     %init;
     int clipToken, noneToken, showingToken, hiddenToken;
     notify_register_dispatch(kSGRelayLockClip, &clipToken, dispatch_get_main_queue(), ^(int t) {
-        share(@kSGLockClipName, SGLockSharedClipPath(), kSGRelayLockClipShared, kMostClipBytes);
+        share(@kSGLockClipName, SGLockSharedClipPath(), kSGRelayLockClipShared, kMostClipBytes, &sg_clipRun);
     });
     int lyricsToken, lyricsPickedToken, canvasPickedToken, askToken;
     notify_register_dispatch(kSGRelayLockLyrics, &lyricsToken, dispatch_get_main_queue(), ^(int t) {
-        share(@kSGLockLyricsName, SGLockSharedLyricsPath(), kSGRelayLockLyricsShared, kMostLyricsBytes);
+        share(@kSGLockLyricsName, SGLockSharedLyricsPath(), kSGRelayLockLyricsShared, kMostLyricsBytes, &sg_lyricsRun);
     });
+    for (NSString *name in @[@kSGRelayLockLyricsPending, @kSGRelayLockLyricsNone]) {
+        int token;
+        notify_register_dispatch(name.UTF8String, &token, dispatch_get_main_queue(), ^(int t) { atomic_fetch_add(&sg_lyricsRun, 1); });
+    }
     // The button's choice kept; a post of it here answers MediaRemoteUI, which hears its own the same way.
     notify_register_dispatch(kSGRelayLockModeLyrics, &lyricsPickedToken, dispatch_get_main_queue(), ^(int t) {
         [addonDefaults() setBool:YES forKey:kLyricsPickedKey];
@@ -306,7 +308,7 @@ static void tellPicked(void) {
     notify_register_dispatch(kSGRelayLockModeAsk, &askToken, dispatch_get_main_queue(), ^(int t) { tellPicked(); });
     tellPicked();
     notify_register_dispatch(kSGRelayLockClipNone, &noneToken, dispatch_get_main_queue(), ^(int t) {
-        atomic_fetch_add(&sg_shareRun, 1);
+        atomic_fetch_add(&sg_clipRun, 1);
         [NSFileManager.defaultManager removeItemAtPath:SGLockSharedClipPath() error:nil];
     });
     notify_register_dispatch(kSGRelayLockShowing, &showingToken, dispatch_get_main_queue(), ^(int t) {

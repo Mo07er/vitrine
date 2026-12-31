@@ -28,7 +28,7 @@
 enum { kSGRelayLevels = 10, kSGRelaySharpnesses = 3 };
 // The add-on's build, set on its pong; raise it with every change to addons/haptics, so an older add-on is offered the copy
 // inside Spotify.
-enum { kSGRelayAddonBuild = 24 };
+enum { kSGRelayAddonBuild = 26 };
 // Below iOS 26, the add-on also fills the lock screen with the now playing cover while Spotify's switch for it is on
 // (AnimatedArtwork.h, SGKeyLockCoverAddon): told "lockart.1" and "lockart.0" as the switch is set and each time the
 // add-on answers. It reads the cover from MediaRemote, as the lock screen's own player does.
@@ -170,8 +170,6 @@ BOOL SGHapticRelayAvailable(void);
 BOOL SGHapticEverywhereOffered(void);
 // The add-on's .deb inside Spotify.app, from the IPA build; nil in an install of Vitrine's .deb alone.
 NSURL *SGHapticAddonPackage(void);
-// The add-on's build as it answered, 0 before it has or when its answer carried none.
-uint64_t SGHapticAddonInstalledBuild(void);
 // Whether the add-on answered with an older build than the copy inside Spotify.
 BOOL SGHapticAddonOutdated(void);
 // Hands the copy inside Spotify to the package manager (the system's Open In, Save to Files among its choices), from

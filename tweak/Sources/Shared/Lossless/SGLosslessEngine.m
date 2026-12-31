@@ -51,7 +51,8 @@ static _Atomic uint64_t sg_readAt;
 
 static bool ringRead(uint64_t at, UInt32 frames, float *l, float *r) {
     atomic_store_explicit(&sg_readAt, at, memory_order_relaxed);
-    uint64_t start = atomic_load(&sg_ringStart), end = atomic_load(&sg_ringEnd);
+    // End first: the writer stores start before end, so a new end comes with a start at least as new.
+    uint64_t end = atomic_load(&sg_ringEnd), start = atomic_load(&sg_ringStart);
     if (at < start || at + frames > end || frames > kRing) return false;
     uint64_t i = at % kRing;
     UInt32 first = (UInt32)MIN((uint64_t)frames, kRing - i);
@@ -205,7 +206,7 @@ static BOOL load(NSString *path, double rate, NSString **error) {
     }
     free(l); free(r);
     sg_path = path;
-    SGLog(@"lossless: read %@, %llu frames at %.0f Hz in %.2f s", path.lastPathComponent, at, rate, CFAbsoluteTimeGetCurrent() - start);
+    SGLog(@"lossless: read a .%@ file, %llu frames at %.0f Hz in %.2f s", path.pathExtension, at, rate, CFAbsoluteTimeGetCurrent() - start);
     if (at + kChunk < sg_reader.frames) { *error = @"the file ended early"; drop(); return NO; }
     return YES;
 }
@@ -216,9 +217,10 @@ static float dot(const float *a, const float *b, vDSP_Length n) {
     return d;
 }
 
-// Normalized correlation of `capture` against `window` (both n long), and the gain that maps the file onto it.
-static float match(const float *capture, const float *window, vDSP_Length n, float *gain) {
-    float cc = dot(capture, window, n), aa = dot(window, window, n), ss = dot(capture, capture, n);
+// Normalized correlation of `capture` against `window` (both n long), and the gain that maps the file onto it. `ss`
+// is the capture's own dot product, the same for every lag.
+static float match(const float *capture, float ss, const float *window, vDSP_Length n, float *gain) {
+    float cc = dot(capture, window, n), aa = dot(window, window, n);
     if (gain) *gain = aa > 0 ? cc / aa : 0;
     return aa > 0 && ss > 0 ? cc / sqrtf(aa * ss) : 0;
 }
@@ -230,12 +232,13 @@ static uint64_t refine(int64_t from, int64_t to, float *score, float *gain) {
     uint32_t span = (uint32_t)(to - from) + sg_capLength;
     float *window = readMono(&sg_reader, from, span);
     uint64_t best = from;
+    float ss = dot(sg_cap, sg_cap, sg_capLength);
     *score = -2;
     for (int64_t lag = from; lag <= to; lag++) {
-        float s = match(sg_cap, window + (lag - from), sg_capLength, NULL);
+        float s = match(sg_cap, ss, window + (lag - from), sg_capLength, NULL);
         if (s > *score) { *score = s; best = lag; }
     }
-    match(sg_cap, window + (best - from), sg_capLength, gain);
+    match(sg_cap, ss, window + (best - from), sg_capLength, gain);
     free(window);
     return best;
 }
@@ -307,7 +310,7 @@ static void fill(NSString *path, double rate, uint64_t from, uint64_t generation
             atomic_store(&sg_ringEnd, end);
             seek = YES;
         }
-        if (end + kChunk > reading + kRing - kChunk) { usleep(20000); continue; }
+        if (end + kChunk > reading + kRing - kChunk) { usleep(100000); continue; }
         UInt32 got = readAt(&reader, end, kChunk, l, r, seek);
         if (!got) break;
         seek = NO;
@@ -397,7 +400,7 @@ static NSDictionary *check(NSString **error) {
         return result;
     }
     int64_t expected = (int64_t)sg_playAsset + (int64_t)(sg_capStart - sg_playSource);
-    if (expected + sg_capLength > sg_reader.frames) {
+    if (expected + sg_capLength > (int64_t)sg_reader.frames) {
         result[@"note"] = @"past the end of the file";
         return result;
     }

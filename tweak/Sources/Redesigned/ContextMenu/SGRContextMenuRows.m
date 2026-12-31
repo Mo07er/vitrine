@@ -1,6 +1,8 @@
 #import <objc/runtime.h>
 #import "SGRContextMenuRows.h"
 #import "Core/SGCore.h"
+#import "Settings/SGPageStyle.h"
+#import "Redesigned/Kit/SGRTokens.h"
 
 @implementation SGRSheetRow
 @end
@@ -8,6 +10,29 @@
 static NSString *const kGlyphStoreKey = @"spotifyglass.redesign.player.menuRows.glyphs";
 static const NSUInteger kStoredGlyphs = 64;
 static NSMutableDictionary<NSString *, UIImage *> *sg_glyphs;
+
+BOOL SGRContextMenuIsSystem(UIViewController *presented) {
+    id transition = presented.transitioningDelegate;
+    return transition && [NSBundle bundleForClass:[transition class]] == [NSBundle bundleForClass:UIView.class] && !SGIsAlertController(presented);
+}
+
+void SGRContextMenuShowPage(UIViewController *page) {
+    UIView *container = page.presentationController.containerView;
+    UIView *sheet = page.presentationController.presentedView;
+    container.userInteractionEnabled = YES;
+    if (!SGRReduceMotion()) {
+        // Additive, so the sheet's own layout keeps its frame. A spring with no overshoot.
+        CASpringAnimation *slide = [CASpringAnimation animationWithKeyPath:@"position.y"];
+        slide.additive = YES;
+        slide.fromValue = @(CGRectGetHeight(sheet.bounds));
+        slide.toValue = @0;
+        slide.stiffness = 250;
+        slide.damping = 32;
+        slide.duration = slide.settlingDuration;
+        [sheet.layer addAnimation:slide forKey:@"sgr.menu.page.slide"];
+    }
+    SGRAnimate(SGRMotionFade, ^{ container.alpha = 1; }, nil);
+}
 
 BOOL SGRContextMenuShows(UIView *view) {
     return !view.hidden && view.alpha > 0.01;
@@ -28,8 +53,9 @@ NSArray<UILabel *> *SGRContextMenuLabels(UIView *root) {
 
 static NSString *identifierIn(UIView *root) {
     __block NSString *found = nil;
-    SGForEachView(root, ^(UIView *view) {
-        if (!found && view.accessibilityIdentifier.length) found = view.accessibilityIdentifier;
+    SGFirstView(root, ^BOOL(UIView *view) {
+        if (view.accessibilityIdentifier.length) found = view.accessibilityIdentifier;
+        return found != nil;
     });
     return found;
 }
@@ -65,6 +91,35 @@ UIImage *SGRContextMenuGlyph(UIView *root, NSString *title) {
     return [picture imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
 }
 
+// Only mirror a real, visible native playback button, never invent a Play
+// action from a DJ title or a cover. The sheet may be intentionally hidden
+// by the dropdown; visibility is measured relative to its live content.
+BOOL SGRContextMenuIsPlayTitle(NSString *title) {
+    NSString *name = [[title stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] lowercaseString];
+    return [@[@"play", @"play preview", @"play dj", @"play dj preview", @"preview dj", @"preview", @"pause", @"pause preview", @"stop preview", @"play voice preview", @"pause voice preview", @"stop voice preview", @"preview voice", @"play sample", @"pause sample"] containsObject:name ?: @""] || [name hasPrefix:@"play preview of "] || [name hasPrefix:@"pause preview of "];
+}
+
+UIControl *SGRContextMenuPlayControl(UIView *root) {
+    if (!root || !SGRContextMenuShows(root)) return nil;
+    __block UIControl *found = nil;
+    SGForEachView(root, ^(UIView *view) {
+        if (found || ![view isKindOfClass:UIControl.class] || !SGRContextMenuShowsIn(view, root) ||
+            !SGRContextMenuIsPlayTitle(view.accessibilityLabel) || CGRectIsEmpty(view.bounds)) return;
+        found = (UIControl *)view;
+    });
+    return found;
+}
+
+BOOL SGRContextMenuPlayEnabled(UIControl *control, UIView *root) {
+    if (!control || !root || !control.enabled || (control.accessibilityTraits & UIAccessibilityTraitNotEnabled) ||
+        !SGRContextMenuShows(root) || !SGRContextMenuShowsIn(control, root)) return NO;
+    for (UIView *view = control; view; view = view.superview) {
+        if (!view.userInteractionEnabled) return NO;
+        if (view == root) return YES;
+    }
+    return NO;
+}
+
 static BOOL rowEnabled(UITableView *table, NSIndexPath *path, UITableViewCell *cell, UILabel *title) {
     if (!cell.userInteractionEnabled) return NO;
     id<UITableViewDelegate> delegate = table.delegate;
@@ -82,9 +137,10 @@ BOOL SGRContextMenuShowsIn(UIView *view, UIView *root) {
 BOOL SGRContextMenuChecked(UIView *row) {
     __block BOOL checked = NO;
     CGFloat half = row.bounds.size.width / 2;
-    SGForEachView(row, ^(UIView *view) {
-        if (checked || view == row || view.bounds.size.width < 8 || ![NSStringFromClass(view.class) containsString:@"IconView"]) return;
+    SGFirstView(row, ^BOOL(UIView *view) {
+        if (view == row || view.bounds.size.width < 8 || !SGClassNamed(view.class, @"IconView")) return NO;
         if (CGRectGetMinX([view convertRect:view.bounds toView:row]) > half && SGRContextMenuShowsIn(view, row)) checked = YES;
+        return checked;
     });
     return checked;
 }
@@ -120,7 +176,7 @@ void SGRContextMenuStoreGlyphs(NSArray<NSArray<SGRSheetRow *> *> *groups) {
     if (changed) [defaults setObject:all forKey:kGlyphStoreKey];
 }
 
-SGRSheetRow *SGRContextMenuReadRow(UITableView *table, NSIndexPath *path) {
+static UITableViewCell *cellAt(UITableView *table, NSIndexPath *path) {
     UITableViewCell *cell = [table cellForRowAtIndexPath:path];
     if (!cell && [table.dataSource respondsToSelector:@selector(tableView:cellForRowAtIndexPath:)]) {
         cell = [table.dataSource tableView:table cellForRowAtIndexPath:path];
@@ -133,7 +189,25 @@ SGRSheetRow *SGRContextMenuReadRow(UITableView *table, NSIndexPath *path) {
         [cell setNeedsLayout];
         [cell layoutIfNeeded];
     }
+    return cell;
+}
+
+static SGRSheetRow *readRow(UITableView *table, NSIndexPath *path, BOOL readPlay) {
+    UITableViewCell *cell = cellAt(table, path);
     NSArray<UILabel *> *labels = SGRContextMenuLabels(cell);
+    // Some preview rows are icon-only; their native control has a label
+    // but no UILabel, and a table delegate is not their tap target.
+    UIControl *play = readPlay ? SGRContextMenuPlayControl(cell) : nil;
+    if (play && (!labels.count || SGRContextMenuIsPlayTitle(labels.firstObject.text))) {
+        SGRSheetRow *row = [SGRSheetRow new];
+        row.path = path;
+        row.title = play.accessibilityLabel;
+        row.identifier = play.accessibilityIdentifier;
+        row.image = SGRContextMenuGlyph(play, row.title) ?: [UIImage systemImageNamed:@"play.fill"];
+        row.enabled = SGRContextMenuPlayEnabled(play, cell);
+        row.nativePlay = YES;
+        return row;
+    }
     if (!labels.count) return nil;
     SGRSheetRow *row = [SGRSheetRow new];
     row.path = path;
@@ -146,8 +220,43 @@ SGRSheetRow *SGRContextMenuReadRow(UITableView *table, NSIndexPath *path) {
     return row;
 }
 
+SGRSheetRow *SGRContextMenuReadRow(UITableView *table, NSIndexPath *path) {
+    return readRow(table, path, NO);
+}
+
+SGRSheetRow *SGRContextMenuReadDJRow(UITableView *table, NSIndexPath *path) {
+    return readRow(table, path, YES);
+}
+
+NSIndexPath *SGRContextMenuFindRow(UITableView *table, SGRSheetRow *row) {
+    if (!row.path) return nil;
+    BOOL (^same)(NSIndexPath *) = ^BOOL(NSIndexPath *path) {
+        UITableViewCell *cell = cellAt(table, path);
+        NSString *identifier = identifierIn(cell);
+        return [SGRContextMenuLabels(cell).firstObject.text isEqualToString:row.title]
+            && (identifier == row.identifier || [identifier isEqualToString:row.identifier]);
+    };
+    NSInteger sections = table.numberOfSections;
+    if (row.path.section < sections && row.path.row < [table numberOfRowsInSection:row.path.section] && same(row.path)) return row.path;
+    NSIndexPath *found = nil;
+    for (NSInteger section = 0; section < sections; section++) {
+        for (NSInteger index = 0; index < [table numberOfRowsInSection:section]; index++) {
+            NSIndexPath *path = [NSIndexPath indexPathForRow:index inSection:section];
+            if (!same(path)) continue;
+            if (found) return nil;
+            found = path;
+        }
+    }
+    return found;
+}
+
 static __weak UIView *sg_libraryCreateSource;
 static CFTimeInterval sg_libraryCreateAt;
+void SGRNoteLibraryCreateSource(UIView *source) {
+    if (!source.window) return;
+    sg_libraryCreateSource = source;
+    sg_libraryCreateAt = CACurrentMediaTime();
+}
 
 @interface SGRLibraryCreateTouch : NSObject <UIGestureRecognizerDelegate>
 - (void)markSource:(UILongPressGestureRecognizer *)touch;
@@ -156,8 +265,7 @@ static CFTimeInterval sg_libraryCreateAt;
 @implementation SGRLibraryCreateTouch
 - (void)markSource:(UILongPressGestureRecognizer *)touch {
     if (touch.state != UIGestureRecognizerStateBegan) return;
-    sg_libraryCreateSource = touch.view;
-    sg_libraryCreateAt = CACurrentMediaTime();
+    SGRNoteLibraryCreateSource(touch.view);
 }
 
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)gesture
@@ -215,4 +323,29 @@ NSArray<SGRSheetRow *> *SGRReadLibraryCreateRows(UIView *root) {
         [rows addObject:row];
     });
     return rows;
+}
+
+#pragma mark - the song's album and artist
+
+static NSString *const kAlbumNumber = @"36", *const kArtistNumber = @"38";
+
+BOOL SGRMenuIsGoRow(NSString *identifier) {
+    return [identifier isEqualToString:kAlbumNumber] || [identifier isEqualToString:kArtistNumber];
+}
+
+UIMenu *SGRMenuGoGroup(BOOL (^has)(NSString *number), void (^picked)(NSString *number)) {
+    NSMutableArray<UIMenuElement *> *actions = [NSMutableArray array];
+    void (^add)(NSString *, NSString *, NSString *) = ^(NSString *number, NSString *title, NSString *symbol) {
+        if (!has(number)) return;
+        [actions addObject:[UIAction actionWithTitle:title image:[UIImage systemImageNamed:symbol] identifier:nil
+                                             handler:^(__unused UIAction *action) { picked(number); }]];
+    };
+    add(kAlbumNumber, SGL(@"Go to Album"), @"square.stack");
+    add(kArtistNumber, SGL(@"Go to Artist"), @"music.mic");
+    if (!actions.count) return nil;
+    return [UIMenu menuWithTitle:@"" image:nil identifier:SGRMenuGoIdentifier options:UIMenuOptionsDisplayInline children:actions];
+}
+
+BOOL SGRMenuKindGoes(NSString *kind) {
+    return !kind.length || [kind isEqualToString:@"track"] || [kind isEqualToString:@"dj"];
 }

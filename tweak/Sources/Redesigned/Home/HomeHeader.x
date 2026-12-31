@@ -17,20 +17,24 @@
 // the header in a right to left language. The pills stay in the stack with no alpha rather than hidden,
 // the way the redesign takes any view out of a stack Spotify arranges (Kit/SGRRestyle.h).
 //
-// The title is Spotify's own name for the tab, read off its tab bar item (id=TabBar.Item.Home, 10.txt:3100),
-// so it follows the app's language.
+// The title is Spotify's own name for the tab, read off its tab bar item, so it follows the app's language.
 #import "Core/SGCore.h"
+#import "Settings/SGMotion.h"
 #import "Redesigned/Kit/SGRKit.h"
+#import "Shared/Navigation/BarTabs.h"
+#import "Shared/Navigation/StockTabs.h"
+#import "Shared/Player/PlayerEvents.h"
 #import "Home.h"
 
-// Tries at finding the tab's name before settling for the English one: a miss walks the window.
-static const NSUInteger kTitleTries = 8;
-
-static char kTitleKey, kTabKey, kPillGlassKey, kPillDimKey, kGlassKey, kButtonsKey, kConnectKey, kTintKey, kWatchKey;
+static char kTitleKey, kPillGlassKey, kPillDimKey, kGlassKey, kButtonsKey, kConnectKey, kTintKey, kWatchKey;
 // The title row's pill: a glass capsule around the filter button and the avatar, 44pt tall, as the reference has
 // it; the menu drives Spotify's own filter chips, hidden in the stack, and offers the device picker when Spotify
 // has one (a now playing bar) and the large shelf's Show all while its heading is gone (HomeTopPicks.x).
 static const CGFloat kPillHeight = 44, kPillButton = 44, kPillPad = 6;
+// The same pill on Home, Search and the Library: each end's icon centred half the height in from that end, and the
+// icons 48pt apart, as the Library's 48pt buttons stand. From the avatar's edge to the filter's centre is 48 less half
+// its 32pt. Spotify's row is 1pt under the other two headers' rows, and is lifted by that.
+static const CGFloat kPillFaceGap = 32, kRowLift = 1;
 // The page's color behind the title (SGRHomeSetPageTint), fading to black over this height.
 static const CGFloat kTintHeight = 480;
 
@@ -81,25 +85,22 @@ static void vanish(UIView *view) {
 
 static UIView *childNamed(UIView *host, NSString *marker) {
     for (UIView *sub in host.subviews) {
-        if ([NSStringFromClass(sub.class) containsString:marker]) return sub;
+        if (SGClassNamed(sub.class, marker)) return sub;
     }
     return nil;
 }
 
-static NSString *tabName(UIWindow *window) {
-    if (sg_tabName || !window) return sg_tabName ?: @"Home";
-    static NSUInteger tries;
-    if (tries >= kTitleTries) return @"Home";
-    tries++;
-    UIView *item = SGRFindByIdentifier(window, @"TabBar.Item.Home", &kTabKey);
+// "Home" until the bar has its tabs. By the tab's identity: its accessibility identifier is in Spotify's language too.
+static NSString *tabName(void) {
+    if (sg_tabName) return sg_tabName;
+    UIView *item = SGBarTab(@"tab:home");
+    if (!item) return SGBarTabOpen ? SGStockTabTitle(@"tab:home") : @"Home";
     __block NSString *name = nil;
-    if (item) SGForEachView(item, ^(UIView *v) {
-        if (!name && [v isKindOfClass:UILabel.class] && ((UILabel *)v).text.length) name = ((UILabel *)v).text;
+    SGFirstView(item, ^BOOL(UIView *v) {
+        if ([v isKindOfClass:UILabel.class] && ((UILabel *)v).text.length) name = ((UILabel *)v).text;
+        return name != nil;
     });
-    if (!name) {
-        if (tries == kTitleTries) SGLog(@"redesign home: the Home tab's name not found, the title stays English");
-        return @"Home";
-    }
+    if (!name) return @"Home";
     sg_tabName = [name copy];
     SGLog(@"redesign home: title \"%@\" from the tab bar", sg_tabName);
     return sg_tabName;
@@ -114,6 +115,7 @@ static UILabel *titleIn(UIView *header) {
         title.adjustsFontSizeToFitWidth = YES;
         title.minimumScaleFactor = 0.6;
         title.userInteractionEnabled = NO;
+        title.autoresizingMask = UIViewAutoresizingFlexibleWidth;   // its pass tells of the header's new width (layoutHeader)
         objc_setAssociatedObject(header, &kTitleKey, title, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
     if (title.superview != header) [header addSubview:title];
@@ -123,6 +125,9 @@ static UILabel *titleIn(UIView *header) {
 // The header's views, found once: the page lays out again as it appears, and the walk names classes.
 static __weak UIView *sg_header;
 static __weak UIStackView *sg_stack;
+// The stack's place the header was last laid out for.
+static CGRect sg_stackPlace;
+static CGFloat sg_headerWidth;   // the header's width at that pass
 // Spotify's feed chip can finish its state transition after the menu is
 // dismissed. Remember the selection made *through this menu* so reopening it
 // immediately shows one checked action even while the hidden chip is stale.
@@ -158,11 +163,9 @@ static NSArray<UIControl *> *chips(UIStackView *stack) {
 // The chip in effect: selected, or drawn solid with its glass hidden (home-feed-default, trees 2026-10-11).
 static BOOL chosen(UIControl *chip) {
     if (chip.selected) return YES;
-    __block BOOL solid = NO;
-    SGForEachView(chip, ^(UIView *v) {
-        if ([NSStringFromClass(v.class) containsString:@"ChipGlassView"] && v.hidden) solid = YES;
-    });
-    return solid;
+    return SGFirstView(chip, ^BOOL(UIView *v) {
+        return SGClassNamed(v.class, @"ChipGlassView") && v.hidden;
+    }) != nil;
 }
 
 // The Following feed (Music, then Following): new releases from followed artists, Spotify's own list and not a Home
@@ -191,7 +194,7 @@ static NSString *nativeFilterSelection(NSArray<UIControl *> *available) {
         SGForEachView(sg_stack, ^(UIView *view) {
             NSString *identifier = view.accessibilityIdentifier;
             if (![identifier hasPrefix:@"home-feed-"] ||
-                ![NSStringFromClass(view.class) containsString:@"PillView"]) return;
+                !SGClassNamed(view.class, @"PillView")) return;
             UIColor *color = view.backgroundColor;
             if (!color && view.layer.backgroundColor) color = [UIColor colorWithCGColor:view.layer.backgroundColor];
             CGFloat h = 0, saturation = 0, brightness = 0, alpha = 0;
@@ -258,7 +261,7 @@ static NSArray<UIMenuElement *> *menuElements(void) {
     UIControl *connect = connectButton(sg_header.window);
     if (connect) {
         __weak UIControl *weakConnect = connect;
-        [more addObject:[UIAction actionWithTitle:@"Devices" image:[UIImage systemImageNamed:@"hifispeaker"] identifier:nil handler:^(UIAction *a) {
+        [more addObject:[UIAction actionWithTitle:SGL(@"Devices") image:[UIImage systemImageNamed:@"hifispeaker"] identifier:nil handler:^(UIAction *a) {
             if (weakConnect) SGRActivate(weakConnect);
         }]];
     }
@@ -266,7 +269,7 @@ static NSArray<UIMenuElement *> *menuElements(void) {
     UIControl *showAll = SGRHomeTopPicksShowAll(&title);
     if (showAll) {
         __weak UIControl *weakShowAll = showAll;
-        [more addObject:[UIAction actionWithTitle:title.length ? [NSString stringWithFormat:@"Show all · %@", title] : @"Show all"
+        [more addObject:[UIAction actionWithTitle:title.length ? [NSString stringWithFormat:SGL(@"Show all · %@"), title] : SGL(@"Show all")
                                             image:[UIImage systemImageNamed:@"rectangle.stack"] identifier:nil handler:^(UIAction *a) {
             if (weakShowAll) SGRActivate(weakShowAll);
         }]];
@@ -280,8 +283,9 @@ static NSArray<UIMenuElement *> *menuElements(void) {
 static UIControl *connectButton(UIView *window) {
     UIView *holder = window ? SGRFindByIdentifier(window, @"Components.ConnectButtonOutputSwitcher", &kConnectKey) : nil;
     __block UIControl *button = [holder isKindOfClass:UIControl.class] ? (UIControl *)holder : nil;
-    if (!button) SGForEachView(holder, ^(UIView *v) {
-        if (!button && [v isKindOfClass:UIControl.class]) button = (UIControl *)v;
+    if (!button) SGFirstView(holder, ^BOOL(UIView *v) {
+        if ([v isKindOfClass:UIControl.class]) button = (UIControl *)v;
+        return button != nil;
     });
     return button;
 }
@@ -301,7 +305,7 @@ static SGRHomePillButtons *buttonsIn(UIView *header) {
     SGRHomePillButtons *buttons = objc_getAssociatedObject(header, &kButtonsKey);
     if (!buttons) {
         buttons = [SGRHomePillButtons new];
-        buttons.filter = pillButton(@"line.3.horizontal.decrease", @"Filter Home");
+        buttons.filter = pillButton(@"line.3.horizontal.decrease", SGL(@"Filter Home"));
         buttons.filter.menu = [UIMenu menuWithChildren:@[[UIDeferredMenuElement elementWithUncachedProvider:^(void (^completion)(NSArray<UIMenuElement *> *)) {
             completion(menuElements());
         }]]];
@@ -314,10 +318,22 @@ static SGRHomePillButtons *buttonsIn(UIView *header) {
     return buttons;
 }
 
+static void repaintFridayRing(void);
+
+// The pill's glass holder, which tells the Friday ring that Home is back in front.
+@interface SGRHomePillHolder : UIView
+@end
+@implementation SGRHomePillHolder
+- (void)didMoveToWindow {
+    [super didMoveToWindow];
+    if (self.window) repaintFridayRing();
+}
+@end
+
 static UIView *glassIn(UIView *header) {
     UIView *glass = objc_getAssociatedObject(header, &kGlassKey);
     if (!glass) {
-        glass = [UIView new];
+        glass = [SGRHomePillHolder new];
         glass.userInteractionEnabled = NO;
         objc_setAssociatedObject(header, &kGlassKey, glass, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
@@ -326,7 +342,6 @@ static UIView *glassIn(UIView *header) {
     return glass;
 }
 
-// Lays the pill out around the avatar, which stays Spotify's in its stack; the pill's leading edge.
 // The stack's place in the header with no transform on it (its center and bounds, which a transform leaves
 // alone): Spotify animates the stack in with a transform, and the one pass this ran in on a 440pt phone saw the
 // stack's frame half a width to the left, with no pass after to put the pill right.
@@ -352,11 +367,16 @@ static void place(UIView *view, CGRect frame) {
 // New Music Friday: the Friday ring requires a confirmed NMF banner or Home card, not merely a colored Music chip.
 // A layer of the pill's glass holder, cut to a capsule's outline. It goes and comes back with the
 // pill's material as the title row scrolls away (riseGlass). Legacy follows feed evidence across midnight;
-// native keeps the weekday gate. Reduce Motion stops the turn. A turn of 6 s needs no more
-// than 30 frames a second.
+// native keeps the weekday gate. It turns once as a greeting (greetWithRing) and rests after that: a frame that turns
+// it while a song plays also moves the progress line at the bottom of the screen, and the system then draws all between
+// the two again, so a ring that never stopped was most of what Home cost to draw.
 static char kFridayKey;
 static const CGFloat kFridayRing = 1.5;
-static const CFTimeInterval kFridayTurn = 6;
+static const CFTimeInterval kFridayTurn = 3, kFridayTurnDelay = 0.4;
+static const NSTimeInterval kFridayAway = 30 * 60;   // out of the app this long, the ring greets again
+static BOOL sg_fridayTurnDue = YES;
+static const CFTimeInterval kFridaySlowTurn = 6;
+static BOOL sg_fridayTurnsOn;   // SGRKeyHomeFridayRing, kept here as each step of a scroll asks: it turns without end
 
 static BOOL sg_glassShown = YES;
 static UIColor *sg_pageTint;
@@ -410,23 +430,46 @@ static BOOL refreshFridayAccentDay(void) {
     return day != nil;
 }
 
-// The ring's turn, on only while it can be seen: a ring faded out with the material keeps no endless animation going
-// under a page scrolled down, nor under Reduce Motion.
-static void turnRing(CALayer *ring, BOOL on) {
-    CALayer *colors = ring.sublayers.firstObject;
-    if (!colors) return;
-    if (!on || SGRReduceMotion()) {
-        [colors removeAnimationForKey:@"turn"];
+static void stopRing(CALayer *ring) {
+    [ring.sublayers.firstObject removeAnimationForKey:@"turn"];
+}
+
+// The open player leaves Home in the window under it: a turn begins once that has gone, and one under way stands still there
+// (Shared/Player/UnderPlayer.x).
+static void keepRingTurning(CALayer *ring, UIView *holder) {
+    if (ring.opacity <= 0.01f || SGRReduceMotion() || NSProcessInfo.processInfo.lowPowerModeEnabled) {
+        stopRing(ring);
         return;
     }
-    if ([colors animationForKey:@"turn"]) return;
+    CALayer *colors = ring.sublayers.firstObject;
+    if ([colors animationForKey:@"turn"].repeatCount > 1 || SGPlayerCovers(holder.window)) return;
+    sg_fridayTurnDue = NO;
+    CABasicAnimation *turn = [CABasicAnimation animationWithKeyPath:@"transform.rotation.z"];
+    turn.fromValue = @0;
+    turn.toValue = @(2 * M_PI);
+    turn.duration = kFridaySlowTurn;
+    turn.repeatCount = HUGE_VALF;
+    turn.removedOnCompletion = NO;
+    turn.preferredFrameRateRange = CAFrameRateRangeMake(10, 30, 30);
+    [colors addAnimation:turn forKey:@"turn"];
+}
+
+// One turn as Home first shows in a launch, and again after kFridayAway in the background. A turn that comes due with the
+// title row scrolled away, under Reduce Motion or in Low Power Mode is let go. It waits for Home while another tab or the
+// player, which leaves Home in the window under it, is in front.
+static void greetWithRing(CALayer *ring, UIView *holder) {
+    if (!sg_fridayTurnDue || !holder.window || SGPlayerIsOpen()
+        || UIApplication.sharedApplication.applicationState == UIApplicationStateBackground) return;
+    sg_fridayTurnDue = NO;
+    if (ring.opacity <= 0.01f || SGRReduceMotion() || NSProcessInfo.processInfo.lowPowerModeEnabled) return;
+    CALayer *colors = ring.sublayers.firstObject;
     CABasicAnimation *turn = [CABasicAnimation animationWithKeyPath:@"transform.rotation.z"];
     turn.fromValue = @0;
     turn.toValue = @(2 * M_PI);
     turn.duration = kFridayTurn;
-    turn.repeatCount = HUGE_VALF;
-    turn.removedOnCompletion = NO;
-    turn.preferredFrameRateRange = CAFrameRateRangeMake(10, 30, 30);
+    turn.beginTime = [colors convertTime:CACurrentMediaTime() fromLayer:nil] + kFridayTurnDelay;
+    turn.timingFunction = [CAMediaTimingFunction functionWithControlPoints:0.3 :0 :0.2 :1];
+    turn.preferredFrameRateRange = CAFrameRateRangeMake(15, 30, 30);
     [colors addAnimation:turn forKey:@"turn"];
 }
 
@@ -434,11 +477,24 @@ static BOOL showFridayRing(void) {
     return legacyFridayEvidence() ? (isFriday() || sg_fridayAccent != nil) : refreshFridayAccentDay();
 }
 
+// showFridayRing for each scroll frame: the calendar is asked at most once a second, the accent read every time.
+static BOOL showFridayRingWhileScrolling(void) {
+    static CFTimeInterval askedAt = -1;
+    static BOOL friday;
+    BOOL legacy = legacyFridayEvidence();
+    CFTimeInterval now = CACurrentMediaTime();
+    if (askedAt < 0 || now - askedAt >= 1) {
+        friday = legacy ? isFriday() : refreshFridayAccentDay();
+        askedAt = now;
+    }
+    return friday || (legacy && sg_fridayAccent != nil);
+}
+
 static void layoutFriday(UIView *holder, CGSize size) {
     CALayer *ring = objc_getAssociatedObject(holder, &kFridayKey);
     BOOL friday = showFridayRing() && size.width > 1;
     if (!friday) {
-        [ring.sublayers.firstObject removeAnimationForKey:@"turn"];
+        stopRing(ring);
         ring.hidden = YES;
         return;
     }
@@ -510,26 +566,29 @@ static void layoutFriday(UIView *holder, CGSize size) {
         outline.path = [UIBezierPath bezierPathWithRoundedRect:line cornerRadius:line.size.height / 2].CGPath;
         [CATransaction commit];
     }
-    turnRing(ring, ring.opacity > 0.01f);
+    if (sg_fridayTurnsOn) keepRingTurning(ring, holder);
+    else greetWithRing(ring, holder);
 }
 
 static CGFloat layoutPill(UIView *header, UIStackView *stack, UIView *face) {
     SGRHomePillButtons *buttons = buttonsIn(header);
     UIView *glass = glassIn(header);
     CGRect faceFrame = face ? facePlace(stack, face) : CGRectZero;
-    CGFloat width = kPillPad + kPillButton + (face ? faceFrame.size.width + kPillPad * 2 : kPillPad);
-    CGFloat maxX = face ? CGRectGetMaxX(faceFrame) + kPillPad : header.bounds.size.width - SGRSideMargin;
-    CGFloat midY = face ? CGRectGetMidY(faceFrame) : CGRectGetMidY(untransformed(stack));
+    CGFloat width = face ? kPillHeight / 2 + kPillFaceGap + faceFrame.size.width + kPillPad : kPillHeight;
+    BOOL rtl = SGRRightToLeft(header);
+    CGFloat maxX = face ? CGRectGetMaxX(faceFrame) + kPillPad : header.bounds.size.width - SGRSideMargin - SGRSideInsets(header).right;
+    if (rtl) maxX = (face ? CGRectGetMinX(faceFrame) - kPillPad : SGRSideMargin + SGRSideInsets(header).left) + width;
+    CGFloat midY = face ? CGRectGetMidY(faceFrame) : CGRectGetMidY(untransformed(stack)) - kRowLift;
     CGRect pill = CGRectMake(round(maxX - width), round(midY - kPillHeight / 2), width, kPillHeight);
     place(glass, pill);
     place(buttons, pill);
-    CGRect filter = CGRectMake(kPillPad, 0, kPillButton, kPillHeight);
+    CGRect filter = CGRectMake(rtl ? width - kPillButton : 0, 0, kPillButton, kPillHeight);
     if (!CGRectEqualToRect(buttons.filter.frame, filter)) buttons.filter.frame = filter;
     UIView *pillGlass = SGRGlassGroupPillInside(glass, face ? @[buttons.filter, face] : @[buttons.filter], &kPillGlassKey, pill.size);
     if (legacyFridayEvidence() && pillGlass)
         SGRDarkenGlass(pillGlass, &kPillDimKey, kPillHeight / 2, SGRBarDim);
     layoutFriday(glass, pill.size);
-    return CGRectGetMinX(pill);
+    return rtl ? CGRectGetMaxX(pill) : CGRectGetMinX(pill);
 }
 
 #pragma mark - the page's color
@@ -570,8 +629,8 @@ static void paintTint(SGRHomeTintView *tint, BOOL animated) {
 static UIColor *selectedMusicAccent(void) {
     if (!sg_stack) return nil;
     __block UIColor *accent = nil;
-    SGForEachView(sg_stack, ^(UIView *view) {
-        if (accent || ![view.accessibilityIdentifier isEqualToString:@"home-feed-music-chip"]) return;
+    SGFirstView(sg_stack, ^BOOL(UIView *view) {
+        if (![view.accessibilityIdentifier isEqualToString:@"home-feed-music-chip"]) return NO;
         UIColor *color = view.backgroundColor;
         if (!color && view.layer.backgroundColor)
             color = [UIColor colorWithCGColor:view.layer.backgroundColor];
@@ -580,6 +639,7 @@ static UIColor *selectedMusicAccent(void) {
         if ([color getHue:&hue saturation:&saturation brightness:&brightness alpha:&alpha] &&
             saturation > 0.16 && brightness > 0.32 && alpha > 0.4)
             accent = color;
+        return accent != nil;
     });
     return accent;
 }
@@ -597,7 +657,7 @@ static UIColor *nativeMusicStrokeAccent(void) {
     SGForEachView(sg_stack, ^(UIView *view) {
         if (![view.accessibilityIdentifier isEqualToString:@"home-feed-music-chip"]) return;
         SGForEachView(view, ^(UIView *part) {
-            if (![NSStringFromClass(part.class) containsString:@"StrokeView"]) return;
+            if (!SGClassNamed(part.class, @"StrokeView")) return;
             if (![part.layer isKindOfClass:CAGradientLayer.class]) return;
             for (id raw in ((CAGradientLayer *)part.layer).colors) {
                 CGColorRef cg = (__bridge CGColorRef)raw;
@@ -630,6 +690,27 @@ static BOOL musicFilterSelected(void) {
 static void repaintFridayRing(void) {
     UIView *glass = sg_header ? objc_getAssociatedObject(sg_header, &kGlassKey) : nil;
     if (glass && glass.bounds.size.width > 1) layoutFriday(glass, glass.bounds.size);
+}
+
+static void watchFridayAway(void) {
+    static NSDate *left;
+    NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+    [center addObserverForName:UIApplicationDidEnterBackgroundNotification object:nil queue:nil usingBlock:^(NSNotification *note) { left = NSDate.date; }];
+    [center addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:nil usingBlock:^(NSNotification *note) {
+        if (left && -left.timeIntervalSinceNow >= kFridayAway) sg_fridayTurnDue = YES;
+        left = nil;
+        repaintFridayRing();
+    }];
+    [center addObserverForName:SGPlayerTransitionEndedNotification object:nil queue:nil usingBlock:^(NSNotification *note) { repaintFridayRing(); }];
+    sg_fridayTurnsOn = SGFlag(SGRKeyHomeFridayRing, NO);
+    [center addObserverForName:SGMotionChangedNotification object:nil queue:nil usingBlock:^(NSNotification *note) {
+        BOOL on = SGFlag(SGRKeyHomeFridayRing, NO);
+        if (on == sg_fridayTurnsOn) return;
+        sg_fridayTurnsOn = on;
+        UIView *glass = sg_header ? objc_getAssociatedObject(sg_header, &kGlassKey) : nil;
+        if (glass) stopRing(objc_getAssociatedObject(glass, &kFridayKey));
+        repaintFridayRing();
+    }];
 }
 
 // The cover sampling path is already asynchronous and cached. Prioritize the
@@ -733,7 +814,7 @@ static BOOL fridayHeadingIn(UIView *scope, BOOL *hasHeading) {
     __block BOOL found = NO, any = NO;
     SGForEachView(scope, ^(UIView *part) {
         if (![part.accessibilityIdentifier isEqualToString:@"Components.UI.SectionHeadingHome"] &&
-            ![NSStringFromClass(part.class) containsString:@"SectionHeadingHome"]) return;
+            !SGClassNamed(part.class, @"SectionHeadingHome")) return;
         any = YES;
         if (found) return;
         // The wrapper is often a plain UIView. The heading text belongs to
@@ -750,12 +831,12 @@ static BOOL fridayHeadingIn(UIView *scope, BOOL *hasHeading) {
 static UIImage *fridayHomeCoverIn(UIView *outerCellContent, BOOL *hasCard) {
     __block BOOL found = NO;
     __block UIImage *cover = nil;
-    SGForEachView(outerCellContent, ^(UIView *candidate) {
-        if (cover || candidate.hidden || candidate.alpha < 0.01 ||
+    SGFirstView(outerCellContent, ^BOOL(UIView *candidate) {
+        if (candidate.hidden || candidate.alpha < 0.01 ||
             ![candidate.accessibilityIdentifier isEqualToString:@"Components.UI.HomeCard"] ||
             !([candidate.accessibilityLabel isEqualToString:@"New Music Friday"] ||
               [candidate.accessibilityLabel hasPrefix:@"New Music Friday."] ||
-              [candidate.accessibilityLabel hasPrefix:@"New Music Friday,"])) return;
+              [candidate.accessibilityLabel hasPrefix:@"New Music Friday,"])) return NO;
         found = YES;
         __block CGFloat largest = 0;
         SGForEachView(candidate, ^(UIView *part) {
@@ -767,6 +848,7 @@ static UIImage *fridayHomeCoverIn(UIView *outerCellContent, BOOL *hasCard) {
                 cover = imageView.image;
             }
         });
+        return cover != nil;
     });
     if (hasCard) *hasCard = found;
     return cover;
@@ -776,12 +858,9 @@ static UIImage *fridayHomeCoverIn(UIView *outerCellContent, BOOL *hasCard) {
 // predicate is also valid on native glass, which does not override the banner.
 static char kFridayBannerProofKey;
 UIImageView *SGRHomeFridayBannerImageIn(UIView *root) {
-    if (![NSStringFromClass(root.class) containsString:@"Discovery_BannerKit.FullBleedBannerElementView"]) return nil;
-    __block UIImageView *bannerImage = nil;
-    SGForEachView(root, ^(UIView *part) {
-        if (!bannerImage && [part isKindOfClass:UIImageView.class] &&
-            [part.accessibilityLabel isEqualToString:@"New Music Friday"])
-            bannerImage = (UIImageView *)part;
+    if (!SGClassNamed(root.class, @"Discovery_BannerKit.FullBleedBannerElementView")) return nil;
+    UIImageView *bannerImage = (UIImageView *)SGFirstView(root, ^BOOL(UIView *part) {
+        return [part isKindOfClass:UIImageView.class] && [part.accessibilityLabel isEqualToString:@"New Music Friday"];
     });
     if (bannerImage || !legacyFridayEvidence() || !musicFilterSelected()) return bannerImage;
     __block UIImageView *graphic = nil;
@@ -897,12 +976,14 @@ static void probeLegacyFridayContent(UIView *page) {
 static void layoutTint(UIView *view) {
     BOOL legacy = legacyFridayEvidence();
     __block UIView *page = legacy ? nil : sg_tintView.superview;
+    if (![page isDescendantOfView:view]) page = nil;
     // A Music/Home filter transition can replace HomePageView without laying
     // out the retained Funkis controller again. Never choose the last tint's
     // old superview before resolving the page currently attached to `view`.
     if (legacy) page = homePageNear(view, 10);
-    if (!page) SGForEachView(view, ^(UIView *v) {
-        if (!page && [v.accessibilityIdentifier hasPrefix:legacy ? @"HomePageView-" : @"HomePageView"] && (!legacy || v.window)) page = v;
+    if (!page) SGFirstView(view, ^BOOL(UIView *v) {
+        if ([v.accessibilityIdentifier hasPrefix:legacy ? @"HomePageView-" : @"HomePageView"] && (!legacy || v.window)) page = v;
+        return page != nil;
     });
     if (!page && sg_tintView.superview && [sg_tintView.superview isDescendantOfView:view]
         && sg_tintView.superview.window == view.window) page = sg_tintView.superview;
@@ -913,9 +994,11 @@ static void layoutTint(UIView *view) {
         tint = [SGRHomeTintView new];
         tint.userInteractionEnabled = NO;
         objc_setAssociatedObject(page, &kTintKey, tint, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        if (!legacy) { sg_tintView = tint; paintTint(tint, NO); }
     }
-    if (legacy) sg_tintView = tint;
+    if (sg_tintView != tint) {
+        sg_tintView = tint;
+        if (!legacy) paintTint(tint, NO);
+    }
     if (tint.superview != page) [page insertSubview:tint atIndex:0];
     if (legacy) paintTint(tint, NO);
     CGRect frame = CGRectMake(0, 0, page.bounds.size.width, kTintHeight);
@@ -934,14 +1017,14 @@ static void layoutTint(UIView *view) {
             if (cell.hidden || cell.contentView.hidden) continue;
             UIView *root = cell.contentView.subviews.firstObject.subviews.firstObject;
             if (musicFilterSelected() && !musicCover &&
-                ![NSStringFromClass(root.class) containsString:@"Discovery_BannerKit.FullBleedBannerElementView"]) {
-                SGForEachView(cell.contentView, ^(UIView *v) {
-                    if (!musicCover && [v isKindOfClass:UIImageView.class] &&
-                        v.bounds.size.width >= 90 && ((UIImageView *)v).image)
-                        musicCover = ((UIImageView *)v).image;
+                !SGClassNamed(root.class, @"Discovery_BannerKit.FullBleedBannerElementView")) {
+                SGFirstView(cell.contentView, ^BOOL(UIView *v) {
+                    if ([v isKindOfClass:UIImageView.class] &&
+                        v.bounds.size.width >= 90 && ((UIImageView *)v).image) musicCover = ((UIImageView *)v).image;
+                    return musicCover != nil;
                 });
             }
-            if (![NSStringFromClass(root.class) containsString:@"Discovery_BannerKit.FullBleedBannerElementView"]
+            if (!SGClassNamed(root.class, @"Discovery_BannerKit.FullBleedBannerElementView")
                 || cell.hidden || cell.contentView.hidden) continue;
             // Unlike Home shelves, this full-bleed banner is wrapped by an
             // opaque section. Clear only its backgrounds, not the image or
@@ -997,6 +1080,25 @@ static void layoutTint(UIView *view) {
     }
 }
 
+// A chip can carry a moving picture (Wrapped's, each December). Rive draws it 60 times a second as long as the chip is in
+// the window, whatever its alpha and with the player over it, so among chips that never show it is put to rest.
+@protocol SGRRivePlayer
+- (void)pause;
+@end
+@protocol SGRRivePicture
+- (id<SGRRivePlayer>)playerDelegate;
+- (void)setPaused:(BOOL)paused;   // MTKView's own ticks
+@end
+
+static void restChips(void) {
+    Class picture = NSClassFromString(@"RiveRuntime.RiveView");
+    SGForEachView(sg_stack, ^(UIView *v) {
+        if (![v isKindOfClass:picture]) return;
+        [((id<SGRRivePicture>)v).playerDelegate pause];
+        [(id<SGRRivePicture>)v setPaused:YES];
+    });
+}
+
 static BOOL findHeader(UIView *view) {
     if (sg_stack && [sg_stack isDescendantOfView:view]) return YES;
     for (UIView *wrapper in view.subviews) {
@@ -1008,6 +1110,7 @@ static BOOL findHeader(UIView *view) {
         if ([sub isKindOfClass:UIStackView.class]) sg_stack = (UIStackView *)sub;
     }
     sg_header = header;
+    restChips();
     if (sg_stack) return YES;
     static dispatch_once_t once;
     dispatch_once(&once, ^{ SGLog(@"redesign home: header stack not found, header left as Spotify's"); });
@@ -1059,19 +1162,22 @@ static void followScroll(UIScrollView *scroll) {
     BOOL menuOpen = SGRGlassGroupMenuOpen(buttons.filter);
     if (!menuOpen) riseGlass(glass, glassFading ? CGAffineTransformMakeTranslation(0, -scrolled) : up, alpha);
     CALayer *ring = objc_getAssociatedObject(glass, &kFridayKey);
-    if (ring && !ring.hidden && !showFridayRing()) {
+    if (ring && !ring.hidden && !showFridayRingWhileScrolling()) {
         ring.hidden = YES;
-        turnRing(ring, NO);
+        stopRing(ring);
     }
     if (ring && !ring.hidden) {
         // Same exact scroll alpha as the Home title and the filter/avatar
         // buttons. Disable implicit CA fading: scrolling is already sampled
         // per frame; an additional layer animation would lag or finish early.
-        [CATransaction begin];
-        [CATransaction setDisableActions:YES];
-        ring.opacity = alpha;
-        [CATransaction commit];
-        turnRing(ring, alpha > 0.01f);
+        if (ring.opacity != (float)alpha) {
+            [CATransaction begin];
+            [CATransaction setDisableActions:YES];
+            ring.opacity = alpha;
+            [CATransaction commit];
+        }
+        if (sg_fridayTurnsOn) keepRingTurning(ring, glass);
+        else if (alpha <= 0.01f) stopRing(ring);
     }
     rise(buttons, up, alpha);
     if (!menuOpen && [sg_face isDescendantOfView:sg_header]) rise(sg_face, up, alpha);
@@ -1098,7 +1204,8 @@ static BOOL scheduleFridayContentEvent(UIView *source) {
     if (!page || !root.window || ![page isDescendantOfView:root]) return NO;
     if (objc_getAssociatedObject(page, &kFridayEventPendingKey)) return YES;
     objc_setAssociatedObject(page, &kFridayEventPendingKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    __weak UIView *weakPage = page, *weakRoot = root;
+    __weak UIView *weakPage = page;
+    __weak UIView *weakRoot = root;
     dispatch_async(dispatch_get_main_queue(), ^{
         UIView *current = weakPage, *host = weakRoot;
         if (!current) return;
@@ -1108,7 +1215,7 @@ static BOOL scheduleFridayContentEvent(UIView *source) {
         probeLegacyFridayContent(current);
         static char kBannerKey;
         UIView *banner = SGFindRemembered(current, &kBannerKey, ^BOOL(UIView *view) {
-            return [NSStringFromClass(view.class) containsString:@"Discovery_BannerKit.FullBleedBannerElementView"];
+            return SGClassNamed(view.class, @"Discovery_BannerKit.FullBleedBannerElementView");
         });
         if (SGRHomeFridayBannerImageIn(banner)) SGRHomeMeasureAgain(banner);
     });
@@ -1177,8 +1284,9 @@ static void followFeed(UIScrollView *feed) {
 static void follow(UIView *view) {
     __block UIScrollView *feed = sg_feed;
     if (![feed isDescendantOfView:view]) feed = nil;
-    if (!feed) SGForEachView(view, ^(UIView *v) {
-        if (!feed && [v isKindOfClass:UIScrollView.class] && v.bounds.size.height > 300) feed = (UIScrollView *)v;
+    if (!feed) SGFirstView(view, ^BOOL(UIView *v) {
+        if ([v isKindOfClass:UIScrollView.class] && v.bounds.size.height > 300) feed = (UIScrollView *)v;
+        return feed != nil;
     });
     if (feed) followFeed(feed);
 }
@@ -1193,11 +1301,16 @@ static void layoutHeader(UIViewController *page);
 // (insetFeed), so nothing moves at rest.
 static char kLiftedKey, kExtraKey, kWrittenKey;
 // Where the feed's first content stood, from the top of the page, before the container rose: the container's old top
-// and the feed's safe area then.
+// and the feed's safe area then. Of a page of sg_firstTopSize: turned, or in a window of another size, the header has
+// another height.
 static CGFloat sg_firstTop;
+static CGSize sg_firstTopSize;
 
 // Room between the header's row (the title and the pill) and the first row of cards, which sat right under it.
 static const CGFloat kFeedGap = 12;
+// From iOS 26 the feed starts at the header row's bottom, 2pt above the first tile. With this much inset the tile
+// starts 8pt under the row, where the Library's chips and the Search field do.
+static const CGFloat kGlassFeedInset = 6;
 
 // The feed's top inset is Spotify's own plus what keeps its first content at sg_firstTop under the safe area it has
 // now. The safe area changes after the container rises (8pt became 56pt, and a lift worked out once left Home 48pt
@@ -1205,12 +1318,25 @@ static const CGFloat kFeedGap = 12;
 // was added last, unless Spotify has set the inset again since (it is no longer the value written here): then all of
 // it is Spotify's, as LibraryHeader.x's raiseList reads it.
 static void insetFeed(UIScrollView *feed) {
-    if (sg_firstTop <= 0 || !feed) return;
+    BOOL glass = !SGBelowiOS26();
+    if (!feed || (!glass && sg_firstTop <= 0)) return;
     // Setting the inset makes UIKit move the offset at once, which the follower hears (SGRFollowOffset) and answers
     // with followScroll, so this is entered again before it has finished: that inner pass is left to the outer one.
     static BOOL inside;
     if (inside) return;
     inside = YES;
+    // Spotify leaves the top inset at 0 here. A floor rather than a sum, so it cannot be added twice.
+    if (glass) {
+        UIEdgeInsets inset = feed.contentInset;
+        if (inset.top < kGlassFeedInset) {
+            BOOL atRest = feed.contentOffset.y <= -feed.adjustedContentInset.top + 1;
+            inset.top = kGlassFeedInset;
+            feed.contentInset = inset;
+            if (atRest) feed.contentOffset = CGPointMake(feed.contentOffset.x, -feed.adjustedContentInset.top);
+        }
+        inside = NO;
+        return;
+    }
     // Legacy already restores Spotify's original first-content position.
     // Do not add a second spacer above the first cards.
     CGFloat gap = SGBelowiOS26() && SGUseLegacyGlass() ? 0 : kFeedGap;
@@ -1253,6 +1379,16 @@ static void keepHeaderClear(UIView *element) {
     if (SGIsVisibleColor(element.layer.backgroundColor)) element.layer.backgroundColor = NULL;
 }
 
+// Measured again when the page has another size. The container is at the page's top by then, so its old top is read off the
+// header's bottom, which Spotify had tied it to; the safe area is left out, as insetFeed takes the feed's own off again.
+static void measureFirstTop(UIView *page, UIView *element) {
+    if (sg_firstTop <= 0 || CGSizeEqualToSize(sg_firstTopSize, page.bounds.size)) return;
+    [page layoutIfNeeded];
+    if (CGRectGetHeight(element.frame) < 1) return;   // Spotify has not sized it yet: a later pass measures
+    sg_firstTopSize = page.bounds.size;
+    sg_firstTop = CGRectGetMaxY(element.frame);
+}
+
 static char kFeedLiftConstraintKey, kHomeReflowPendingKey, kHomeReflowTriesKey;
 static void liftFeed(UIView *element) {
     // The layout callback can be re-entered while a constraint is activated.
@@ -1260,7 +1396,7 @@ static void liftFeed(UIView *element) {
     if (lifting || !element) return;
     UIView *page = element.superview;
     if (!SGBelowiOS26() || !page) return;
-    if ([NSStringFromClass(element.class) containsString:@"HomeHeaderElement"]) keepHeaderClear(element);
+    if (SGClassNamed(element.class, @"HomeHeaderElement")) keepHeaderClear(element);
 
     UIView *home = homePageNear(page, 7);
     UIView *container = home;
@@ -1286,6 +1422,9 @@ static void liftFeed(UIView *element) {
         if ((forward && c.secondItem == element && c.secondAttribute == NSLayoutAttributeBottom) ||
             (reverse && c.firstItem == element && c.firstAttribute == NSLayoutAttributeBottom)) below = c;
     }
+    lifting = YES;
+    measureFirstTop(page, element);
+    lifting = NO;
     CGFloat top = CGRectGetMinY(container.frame);
     if (activeTop && fabs(top) < 1.0) {
         insetFeed(feed);
@@ -1298,6 +1437,7 @@ static void liftFeed(UIView *element) {
     if (sg_firstTop <= 0) {
         CGFloat before = CGRectGetMinY(container.frame);
         sg_firstTop = before + feed.safeAreaInsets.top;
+        sg_firstTopSize = page.bounds.size;
     }
     lifting = YES;
     if (below) below.active = NO;
@@ -1362,21 +1502,46 @@ static void layoutHeader(UIViewController *page) {
         face.userInteractionEnabled = YES;
         face.accessibilityElementsHidden = NO;
     }
-    if (stack.semanticContentAttribute != UISemanticContentAttributeForceRightToLeft) {
-        stack.semanticContentAttribute = UISemanticContentAttributeForceRightToLeft;
+    // Against the page's own direction, which puts the avatar, Spotify's first, at the trailing edge.
+    BOOL rtl = SGRRightToLeft(header);
+    UISemanticContentAttribute turned = rtl ? UISemanticContentAttributeForceLeftToRight : UISemanticContentAttributeForceRightToLeft;
+    if (stack.semanticContentAttribute != turned) {
+        stack.semanticContentAttribute = turned;
         [stack setNeedsLayout];
+    }
+    // Spotify keeps the avatar 16pt from the page's edge, by the stack's margin, which on a closed iPhone Duo is under the
+    // clock. Its own margins are what stands there and was not set here, so ones Spotify sets later count too.
+    static char kOwnKey, kSetKey;
+    UIEdgeInsets sides = SGRSideInsets(header);
+    CGFloat side = SGRSideways(header) ? 0 : rtl ? sides.left : sides.right;
+    // The pill reaches past the avatar in it, and it is the pill that ends at the page's margin.
+    if (face && SGRHomeLook()) side += kPillPad;
+    NSDirectionalEdgeInsets margins = stack.directionalLayoutMargins;
+    NSValue *set = objc_getAssociatedObject(stack, &kSetKey), *own = objc_getAssociatedObject(stack, &kOwnKey);
+    if (!set || !NSDirectionalEdgeInsetsEqualToDirectionalEdgeInsets(set.directionalEdgeInsetsValue, margins)) {
+        own = [NSValue valueWithDirectionalEdgeInsets:margins];
+        objc_setAssociatedObject(stack, &kOwnKey, own, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    NSDirectionalEdgeInsets wanted = own.directionalEdgeInsetsValue;
+    wanted.leading += side;    // the stack runs against the page here (above)
+    wanted.top -= kRowLift;
+    wanted.bottom += kRowLift;
+    if (!NSDirectionalEdgeInsetsEqualToDirectionalEdgeInsets(margins, wanted)) {
+        stack.directionalLayoutMargins = wanted;
+        objc_setAssociatedObject(stack, &kSetKey, [NSValue valueWithDirectionalEdgeInsets:wanted], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
     [stack layoutIfNeeded];
     // With the Home look off, the avatar stands alone in the stack and the title ends before it; it rises and fades
     // with the title either way.
-    CGFloat pillLeading = face ? CGRectGetMinX(facePlace(stack, face)) : header.bounds.size.width - SGRSideMargin + SGRGrid;
+    CGFloat pillLeading = face ? CGRectGetMinX(facePlace(stack, face)) : header.bounds.size.width - SGRSideMargin - sides.right + SGRGrid;
+    if (rtl) pillLeading = face ? CGRectGetMaxX(facePlace(stack, face)) : SGRSideMargin + sides.left - SGRGrid;
     if (SGRHomeLook()) {
         pillLeading = layoutPill(header, stack, face);
         layoutTint(view);
     }
 
     UILabel *title = titleIn(header);
-    NSString *text = tabName(header.window);
+    NSString *text = tabName();
     if (![title.text isEqualToString:text]) {
         title.text = text;
         title.accessibilityLabel = text;
@@ -1386,8 +1551,30 @@ static void layoutHeader(UIViewController *page) {
 
     CGFloat trailing = pillLeading - SGRGrid;
     CGFloat height = ceil(font.lineHeight);
-    CGRect frame = CGRectMake(SGRSideMargin, round(CGRectGetMidY(untransformed(stack)) - height / 2), MAX(0, trailing - SGRSideMargin), height);
+    CGFloat leading = SGRContentStart(header);
+    if (rtl) {
+        trailing = header.bounds.size.width - leading;
+        leading = pillLeading + SGRGrid;
+    }
+    sg_stackPlace = untransformed(stack);
+    sg_headerWidth = header.bounds.size.width;
+    CGRect frame = CGRectMake(leading, round(CGRectGetMidY(sg_stackPlace) - kRowLift - height / 2), MAX(0, trailing - leading), height);
     place(title, frame);
+    // Turning an iPad, and opening its player beside the page, size the header after the page's own pass. The title
+    // stretches with it, so its pass tells; Spotify watches the header itself, whose class the kit leaves alone.
+    __weak UIViewController *weakPage = page;
+    SGRWatchLayout(title, ^(UIView *laidOut) {
+        UIViewController *shown = weakPage;
+        if (!shown || !sg_stack || laidOut.superview != sg_header) return;
+        if (!CGRectEqualToRect(untransformed(sg_stack), sg_stackPlace)) layoutHeader(shown);
+        // Right to left, the stack gets its new place after the title.
+        else if (sg_header.bounds.size.width != sg_headerWidth) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                UIViewController *still = weakPage;
+                if (still && sg_header.bounds.size.width != sg_headerWidth) layoutHeader(still);
+            });
+        }
+    });
     follow(view);
 
     static dispatch_once_t once;
@@ -1403,11 +1590,12 @@ static void layoutHeader(UIViewController *page) {
 // while the old one is still in the window. The feed's own controller hands it the follower on each of its passes.
 
 static UIImage *fridayBanner(UIView *root) {
-    if (![NSStringFromClass(root.class) containsString:@"Discovery_BannerKit.FullBleedBannerElementView"]) return nil;
+    if (!SGClassNamed(root.class, @"Discovery_BannerKit.FullBleedBannerElementView")) return nil;
     __block UIImage *image = nil;
-    SGForEachView(root, ^(UIView *part) {
-        if (!image && [part isKindOfClass:UIImageView.class] &&
+    SGFirstView(root, ^BOOL(UIView *part) {
+        if ([part isKindOfClass:UIImageView.class] &&
             [part.accessibilityLabel isEqualToString:@"New Music Friday"]) image = ((UIImageView *)part).image;
+        return image != nil;
     });
     return image;
 }
@@ -1493,10 +1681,8 @@ static void scheduleHomeReflowForLoadedPage(UIView *loadedView) {
     });
 }
 
-%hook _TtC16Home_EvoPageImpl33EvoLoadableResourceViewController
-- (void)viewDidLayoutSubviews {
-    %orig;
-    UIView *view = ((UIViewController *)self).viewIfLoaded;
+static void feedLaidOut(UIViewController *page) {
+    UIView *view = page.viewIfLoaded;
     if (!sg_pageView || !view.window || ![view isDescendantOfView:sg_pageView]) return;
     if (legacyFridayEvidence()) scheduleHomeReflowForLoadedPage(view);
     else probeFridayContent(sg_pageView);
@@ -1507,6 +1693,33 @@ static void scheduleHomeReflowForLoadedPage(UIView *loadedView) {
         }
     }
 }
+
+%hook _TtC16Home_EvoPageImpl33EvoLoadableResourceViewController
+- (void)viewDidLayoutSubviews {
+    %orig;
+    feedLaidOut((UIViewController *)self);
+}
+%end
+
+// 9.2.10 has a second class for Home's page, with the same methods.
+%group HomeIA
+%hook _TtC16Home_EvoPageImpl39HomeIAEvoLoadableResourceViewController
+- (void)viewDidLayoutSubviews {
+    %orig;
+    feedLaidOut((UIViewController *)self);
+}
+%end
+%end
+
+// 9.1.90 has no Rive.
+%group HomeMovingChips
+%hook _TtC11RiveRuntime13RiveViewModel
+- (void)playerWithPlayedWithModel:(id)model {
+    %orig;
+    // Rive reports a start from inside it.
+    dispatch_async(dispatch_get_main_queue(), ^{ restChips(); });
+}
+%end
 %end
 
 %hook _TtC19Home_FunkisPageImpl20FunkisViewController
@@ -1521,11 +1734,19 @@ static void scheduleHomeReflowForLoadedPage(UIView *loadedView) {
     %orig;
     [((UIViewController *)self).viewIfLoaded setNeedsLayout];
 }
+
+- (void)viewSafeAreaInsetsDidChange {
+    %orig;
+    SGRLayOutAgain(((UIViewController *)self).viewIfLoaded);
+}
 %end
 
 %ctor {
     if (!SGRedesignedUI()) return;
     %init;
+    if (SGFindClass(@"_TtC16Home_EvoPageImpl39HomeIAEvoLoadableResourceViewController")) %init(HomeIA);
+    if (objc_getClass("_TtC11RiveRuntime13RiveViewModel")) %init(HomeMovingChips);
+    if (SGRHomeLook()) watchFridayAway();
     sg_followsPlayer = SGRHomeLook() && SGHidden(SGRKeyHomePlayingColour);
     if (sg_followsPlayer) {
         [NSNotificationCenter.defaultCenter addObserverForName:SGRPlayingColourDidChangeNotification object:nil queue:nil usingBlock:^(NSNotification *note) {

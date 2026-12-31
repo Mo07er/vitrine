@@ -7,7 +7,7 @@ body:
     attributes:
       value: |
         Reports without the details below can't be reproduced and get closed.
-        Both versions are in Spotify → Settings → **Mod Settings → Mod**.
+        Both versions are in Spotify → Settings → **Vitrine settings → About**.
   - type: checkboxes
     id: checks
     attributes:
@@ -15,22 +15,22 @@ body:
       options:
         - label: I searched the open and closed issues and this isn't reported yet.
           required: true
-        - label: I'm on the newest release (Mod Settings → Mod → Updates).
+        - label: I'm on the newest release (Vitrine settings → About → Updates).
           required: true
   - type: input
     id: mod-version
     attributes:
       label: Mod version
-      description: Mod Settings → Mod → Version
-      placeholder: "0.18.0"
+      description: Vitrine settings → About → Version
+      placeholder: "1.0.0-beta.22"
     validations:
       required: true
   - type: input
     id: spotify-version
     attributes:
       label: Spotify version
-      description: Mod Settings → Mod → Spotify. The mod is built for 9.1.78; other versions may break.
-      placeholder: "9.1.78"
+      description: Vitrine settings → About → Spotify. The mod is built for 9.2.10; other versions may break.
+      placeholder: "9.2.10"
     validations:
       required: true
   - type: input
@@ -44,10 +44,22 @@ body:
     id: look
     attributes:
       label: Look
-      description: The switch at the top of Mod Settings.
+      description: The switch at the top of Vitrine settings.
       options:
         - Redesign
         - Spotify's own look
+    validations:
+      required: true
+  - type: dropdown
+    id: legacy-glass
+    attributes:
+      label: Legacy Liquid Glass
+      description: Below iOS 26 with the redesign, the switch in Vitrine settings → Appearance.
+      options:
+        - "On"
+        - "Off"
+        - Unavailable on this phone
+        - No such switch (iOS 26 or later, or Spotify's own look)
     validations:
       required: true
   - type: dropdown
@@ -89,6 +101,6 @@ body:
     id: settings
     attributes:
       label: Your settings (optional)
-      description: Mod Settings → Mod → Export settings, then attach the file. Makes switch-specific bugs much easier to find.
+      description: Vitrine settings → About → Export settings, then attach the file. Makes switch-specific bugs much easier to find.
     validations:
       required: false

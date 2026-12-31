@@ -33,5 +33,7 @@ void SGShapeGlass(UIView *glass, CGFloat radius, BOOL capsule);
 // which the controller's own override does not reach. Call it after modalPresentationStyle is set.
 void SGPresentDark(UIViewController *controller);
 
-// The areas each look keeps transparent are its own: Native/Appearance/Repaint.h and
-// Redesigned/Kit/SGRRepaint.h.
+// Whether controls stay up, not leaving by themselves: VoiceOver and Switch Control take longer to get to them.
+static inline BOOL SGKeepsControlsUp(void) {
+    return UIAccessibilityIsVoiceOverRunning() || UIAccessibilityIsSwitchControlRunning();
+}

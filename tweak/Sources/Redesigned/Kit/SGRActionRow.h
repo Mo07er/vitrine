@@ -32,6 +32,13 @@
 // than scrolling with its header, so it is left where it is, concealed, and this stands in for it.
 @interface SGRMirrorButton : UIControl
 @property (nonatomic, weak, readonly) UIView *source;
+// The two controls remain direct children of their page (menu routing uses that parent).
+// When a shared pane is installed behind them, omit each button's own glass.
+@property (nonatomic) BOOL sharedGlass;
+// An optional source claim before the native action runs (e.g. the Sort dropdown).
+@property (nonatomic, copy) void (^willActivate)(SGRMirrorButton *button);
+// Return YES to own presentation; the native action is otherwise unchanged.
+@property (nonatomic, copy) BOOL (^activateInstead)(SGRMirrorButton *button);
 // Drawn, in white, when Spotify's button has no image view to copy (a glyph it draws itself).
 @property (nonatomic, strong) UIImage *fallbackGlyph;
 // YES draws fallbackGlyph centred at its own size and never Spotify's image: for a control whose own image has
@@ -55,6 +62,9 @@
 @property (nonatomic, copy) BOOL (^readState)(BOOL *on);
 @property (nonatomic, copy) NSString *stateOffSymbol;
 @property (nonatomic, copy) NSString *stateOnSymbol;
+// YES draws a flat circle (SGRKeepFlatCircle) instead of the glass, lighter while the button is on, with the glyph
+// never in the accent: the header's circles beside Play. NO, the default, is the glass.
+@property (nonatomic) BOOL flat;
 // Takes the glyph, its color and the label from `source`, and follows the glyph as Spotify swaps it
 // (shuffle turning on). Cheap to call again on every pass.
 //
@@ -64,6 +74,10 @@
 // lays out anything the page hears. So is the add-to button, drawn as a plus or, saved, a checkmark.
 - (void)feedFrom:(UIView *)source;
 @end
+
+// A plain gray circle SGRActionHeight across in the middle of `button`, under its glyph, lighter while `on`.
+// Cheap to call again on every layout pass.
+void SGRKeepFlatCircle(UIView *button, BOOL on);
 
 // The ⋯ every redesigned entity page pins to its top trailing corner, level with the back button: one
 // button, one size, one place on the playlist, the album and the artist. It is added to `page` -- the
@@ -86,6 +100,8 @@ UIView *SGRPinnedMoreRecentPage(void);
 // The pinned ⋯ itself, tapped within that window, or nil: what the redesign's system menu opens from
 // (Redesigned/ContextMenu).
 SGRMirrorButton *SGRPinnedMoreRecentButton(void);
+// The touch's sheet has come, so a sheet that follows within the window (a long press on a row) is not that ⋯'s.
+void SGRPinnedMoreSpend(void);
 
 // The mirror of SGRPinnedMore at the leading edge: one glass circle, the same size and inset, in place of
 // Spotify's own back button, which is hidden. Resizing and glassing Spotify's box in place fought the

@@ -1,11 +1,11 @@
 // Browse > Genres has a custom floating heading, not a UINavigationBar title.
-// The page's Share/Back actions stay Spotify's, with glass behind their glyphs.
+// The page's Share and Back are pinned to it as glass circles that fire Spotify's own.
 #import "Core/SGCore.h"
 #import "Redesigned/Kit/SGRKit.h"
 #import "Redesigned/Kit/SGRChips.h"
 #import "Pages.h"
 
-static char kTitleGlass, kShareGlass;
+static char kTitleGlass, kShare;
 
 static void glassGenreTitle(UIView *header, UIView *holder, UILabel *label,
                             UIView *root, UIView *back) {
@@ -44,39 +44,35 @@ static void dress(UIViewController *page) {
     SGRDressBarPageBackOnly(page);
     UIView *content = SGRChildNamed(page.navigationController.navigationBar, @"_UINavigationBarContentView");
     UIView *trailing = SGRBarStackButton(content, NO);
-    UIView *button = SGRChildNamed(trailing, @"_UIModernBarButton");
-    if (button.bounds.size.width > 1) {
-        SGRUnclipUpTo(button, ^BOOL(UIView *v) { return v.superview == page.navigationController.navigationBar; });
-        SGRGlassInside(button, &kShareGlass, 44);
-    }
     UIView *root = page.viewIfLoaded;
+    SGRPinnedTrailing(root, &kShare, trailing, 0, [UIImage systemImageNamed:@"square.and.arrow.up"]);
     UIView *back = SGRPinnedBackIn(root);
     BOOL legacy = SGUseLegacyGlass();
     __block UIView *header = nil, *title = nil;
     __block UILabel *label = nil;
     __block CGFloat bestDistance = CGFLOAT_MAX;
     SGForEachView(root, ^(UIView *view) {
-        NSString *name = NSStringFromClass(view.class);
-        if (legacy && [name isEqualToString:@"_TtCE15Encore_ChipsKitO16EncoreFoundation6Encore8ChipView"]) {
+        Class cls = view.class;
+        if (legacy && SGClassIs(cls, @"_TtCE15Encore_ChipsKitO16EncoreFoundation6Encore8ChipView")) {
             SGRGlassEncoreChip(view);
             return;
         }
-        if ([name hasSuffix:@"HeaderView"] && [name containsString:@"Browse_GenrePageImpl"]) {
+        if (SGClassEndsWith(cls, @"HeaderView") && SGClassNamed(cls, @"Browse_GenrePageImpl")) {
             if (view.backgroundColor && SGIsBaseSurface(view.layer.backgroundColor)) {
                 view.backgroundColor = UIColor.clearColor;
                 view.layer.backgroundColor = NULL;
                 SGRHoldClear(view);
             }
             for (UIView *sub in view.subviews)
-                if ([NSStringFromClass(sub.class) containsString:@"GradientFillView"]) SGRConceal(sub);
+                if (SGClassNamed(sub.class, @"GradientFillView")) SGRConceal(sub);
             return;
         }
-        if (![name hasSuffix:@"EncoreLabel"] || view.hidden || view.alpha < 0.05 ||
+        if (!SGClassEndsWith(cls, @"EncoreLabel") || view.hidden || view.alpha < 0.05 ||
             view.bounds.size.height <= 1 || view.bounds.size.height > 25) return;
         UIView *container = view.superview;
         while (container && container != root) {
-            NSString *parent = NSStringFromClass(container.class);
-            if ([parent hasSuffix:@"HeaderView"] && [parent containsString:@"Browse_GenrePageImpl"]) break;
+            Class parent = container.class;
+            if (SGClassEndsWith(parent, @"HeaderView") && SGClassNamed(parent, @"Browse_GenrePageImpl")) break;
             container = container.superview;
         }
         if (!container || container == root || container.bounds.size.height > 120 ||

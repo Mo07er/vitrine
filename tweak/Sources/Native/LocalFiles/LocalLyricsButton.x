@@ -10,6 +10,7 @@
 // is not told the same: its hasLyrics is a Swift protocol requirement with no Objective-C method on the
 // class or its protocols in the binary, so Swift reaches it through its witness table and a method added
 // for a hook would never be called.
+#import <stdatomic.h>
 #import "Core/SGCore.h"
 #import "Headers/SPTPlayer.h"
 #import "Shared/LocalFiles/LocalFiles.h"
@@ -43,11 +44,13 @@ static void addButton(UIViewController *unit) {
     [button setImage:[UIImage systemImageNamed:@"quote.bubble" withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:20 weight:UIImageSymbolWeightRegular]]
             forState:UIControlStateNormal];
     button.tintColor = UIColor.whiteColor;
-    button.accessibilityLabel = @"Lyrics";
+    button.accessibilityLabel = SGL(@"Lyrics");
     button.translatesAutoresizingMaskIntoConstraints = NO;
     __weak UIViewController *weakUnit = unit;
     [button addAction:[UIAction actionWithHandler:^(UIAction *action) {
-        [weakUnit presentViewController:SGLocalLyricsPage() animated:YES completion:nil];
+        UIViewController *page = SGLocalLyricsPage();
+        SGPresentDark(page);
+        [weakUnit presentViewController:page animated:YES completion:nil];
     }] forControlEvents:UIControlEventTouchUpInside];
     [host addSubview:button];
 
@@ -74,15 +77,50 @@ static void addButton(UIViewController *unit) {
 }
 %end
 
-// Read for every track in every list many times a second: a prefix check for any other track.
+static _Atomic NSUInteger sg_linksEpoch = 1;
+
+@interface SGLocalLyricsMetaCache : NSObject {
+@public
+    NSDictionary *metadata;
+    NSUInteger epoch;
+    NSDictionary *result;
+}
+@end
+@implementation SGLocalLyricsMetaCache
+@end
+
+// Read for every track in every list many times a second: one kept answer for any other track.
 %hook SPTPlayerTrack
 - (NSDictionary *)metadata {
     NSDictionary *metadata = %orig;
-    NSString *uri = SGURIString(self.URI);
-    if (!SGLocalFileIs(uri) || [@"true" isEqual:metadata[@"has_lyrics"]] || !SGImportedLRCLinkedTo(uri)) return metadata;
-    NSMutableDictionary *linked = metadata ? [metadata mutableCopy] : [NSMutableDictionary dictionary];
-    linked[@"has_lyrics"] = @"true";
-    return linked;
+    // A track keeps its URI, so whether it is a local file is kept on it, as in Shared/LocalFiles/LocalFileInfo.x.
+    static char kLocalKey, kMetaCacheKey;
+    NSNumber *local = objc_getAssociatedObject(self, &kLocalKey);
+    if (!local) objc_setAssociatedObject(self, &kLocalKey, local = @(SGLocalFileIs(SGURIString(self.URI))), OBJC_ASSOCIATION_RETAIN);
+    if (!local.boolValue) return metadata;
+    if ([metadata isKindOfClass:NSMutableDictionary.class]) {
+        if (![@"true" isEqual:metadata[@"has_lyrics"]] && SGImportedLRCLinkedTo(SGURIString(self.URI))) {
+            NSMutableDictionary *linked = [metadata mutableCopy];
+            linked[@"has_lyrics"] = @"true";
+            return [linked copy];
+        }
+        return metadata;
+    }
+    NSUInteger epoch = atomic_load_explicit(&sg_linksEpoch, memory_order_acquire);
+    SGLocalLyricsMetaCache *kept = objc_getAssociatedObject(self, &kMetaCacheKey);
+    if (kept && kept->metadata == metadata && kept->epoch == epoch) return kept->result;
+    NSDictionary *result = metadata;
+    if (![@"true" isEqual:metadata[@"has_lyrics"]] && SGImportedLRCLinkedTo(SGURIString(self.URI))) {
+        NSMutableDictionary *linked = metadata ? [metadata mutableCopy] : [NSMutableDictionary dictionary];
+        linked[@"has_lyrics"] = @"true";
+        result = [linked copy];
+    }
+    kept = [SGLocalLyricsMetaCache new];
+    kept->metadata = metadata;
+    kept->epoch = epoch;
+    kept->result = result;
+    objc_setAssociatedObject(self, &kMetaCacheKey, kept, OBJC_ASSOCIATION_RETAIN);
+    return result;
 }
 %end
 
@@ -95,6 +133,9 @@ static void addButton(UIViewController *unit) {
     SGAddPlayerStateObserver(observer);
     // An import for the track playing, or the delete of its file, changes the button with no new track.
     [NSNotificationCenter.defaultCenter addObserverForName:SGImportedLRCDidChangeNotification object:nil queue:nil
-                                                usingBlock:^(NSNotification *note) { showButtons(); }];
+                                                usingBlock:^(NSNotification *note) {
+        atomic_fetch_add_explicit(&sg_linksEpoch, 1, memory_order_release);
+        dispatch_async(dispatch_get_main_queue(), ^{ showButtons(); });
+    }];
     SGRequireClasses(@[@"_TtC20NowPlaying_ModesImpl18FooterElementsUnit", @"SPTPlayerTrack"]);
 }

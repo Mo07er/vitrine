@@ -72,7 +72,6 @@ typedef struct {
     [self addSubview:_scroll];
     _stack = [[UIView alloc] initWithFrame:self.bounds];
     [_scroll addSubview:_stack];
-    [self addGestureRecognizer:[[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(tapped:)]];
     // The lines fade out at the top and the bottom, as the lyrics page's do.
     _fade = [CAGradientLayer layer];
     _fade.colors = @[(id)UIColor.clearColor.CGColor, (id)UIColor.blackColor.CGColor, (id)UIColor.blackColor.CGColor, (id)UIColor.clearColor.CGColor];
@@ -133,18 +132,18 @@ static NSNumber *numberIn(id value) {
 // and the wave, the texts shown and in what order, the Latin letters and the delay.
 - (void)takeLook:(NSDictionary *)look {
     // Each held to the Lyrics page's ranges, copied here as the add-on has no settings of its own: LyricsLook.m's kLeast and
-    // kMost for the look, LyricsSettings.m's Delay slider for the delay. A missing or strange one takes Apple Music's.
+    // kMost for the look, LyricsSettings.m's Delay slider with a song's own offset (SGLyricsTrackOffsetLimitMs) for the delay. A missing or strange one takes Apple Music's.
     double (^value)(NSString *, double, double, double) = ^double(NSString *key, double fallback, double least, double most) {
         NSNumber *number = numberIn(look[key]);
         double read = number ? number.doubleValue : fallback;
         return isfinite(read) ? MAX(least, MIN(most, read)) : fallback;
     };
-    CGFloat size = value(@"size", 30, 22, 40), blur = value(@"blur", 1, 0, 2);
-    _gap = value(@"spacing", 24, 12, 40);
+    CGFloat size = value(@"size", 34, 22, 40), blur = value(@"blur", 1, 0, 2);
+    _gap = value(@"spacing", 25, 12, 40);
     _blurPerLine = SGKaraokeBlurPerLine * blur;
     _maxBlur = SGKaraokeMaxBlur * blur;
     SGKaraokeSetGlowAndWave(value(@"glow", 1, 0, 2), value(@"wave", 1, 0, 2));
-    _delay = (NSInteger)value(@"delay", 0, 0, 1000);
+    _delay = (NSInteger)value(@"delay", 0, -2000, 3000);
     _sweepsEstimates = numberIn(look[@"sweepsEstimates"]).boolValue;
     BOOL hasSpoken = NO, hasTranslation = NO;
     for (SGKaraokeLine *line in _lines) {
@@ -180,7 +179,6 @@ static NSNumber *numberIn(id value) {
     }
 }
 
-// The lines shown let go, faded out where they are when `fading`; a new set comes in over them.
 - (void)dropLinesFading:(BOOL)fading {
     UIView *leaving = _stack;
     _stack = [[UIView alloc] initWithFrame:self.bounds];
@@ -271,12 +269,12 @@ static NSNumber *numberIn(id value) {
     [self checkAvailable];
 }
 
-// Where the song is now, as the lines are timed against it: the clock run on since it was heard, less the delay. A
-// clock of another song holds the lines where they were.
+// Where the song is now, as the lines are timed against it: the clock run on since it was heard, less the delay, and the
+// song's top until the delay has passed. -1 before a clock is heard.
 - (double)songMs {
     if (_clockMs < 0 && !_held) return -1;
     if (_held || _clockTag != _tag) return _heldMs;
-    return _clockMs + (_clockPlaying ? (CACurrentMediaTime() - _clockAt) * 1000 * _clockSpeed : 0) - _delay;
+    return MAX(0, _clockMs + (_clockPlaying ? (CACurrentMediaTime() - _clockAt) * 1000 * _clockSpeed : 0) - _delay);
 }
 
 - (BOOL)running {
@@ -284,7 +282,6 @@ static NSNumber *numberIn(id value) {
 }
 
 - (void)checkAvailable {
-    // Held, the last song's lines stay up while the next one's come.
     BOOL available = _lines.count && _tag && (_clockTag == _tag || _held);
     if (available == _available) return;
     _available = available;
@@ -437,7 +434,7 @@ static NSNumber *numberIn(id value) {
     view.blur = distance == 0 || _browsing ? 0 : MIN(_maxBlur, distance * _blurPerLine);
     BOOL near = CGRectIntersectsRect(CGRectInset(self.bounds, 0, -height / 2), frame)
              || CGRectIntersectsRect(CGRectInset(self.bounds, 0, -height / 2), view.frame);
-    if (!animated || !near) {
+    if (!animated || !near || UIAccessibilityIsReduceMotionEnabled()) {
         view.center = center;
         view.transform = transform;
         return;
@@ -464,7 +461,6 @@ static NSNumber *numberIn(id value) {
     return view;
 }
 
-// Views for the lines in the view and just outside it; the ones further off are let go, a few made a frame.
 - (void)showLinesInSight {
     if (!_tops.count) return;
     CGFloat height = self.bounds.size.height, offset = _scroll.contentOffset.y;
@@ -481,7 +477,6 @@ static NSNumber *numberIn(id value) {
     }
     NSInteger count = (NSInteger)_lines.count;
     NSUInteger made = 0;
-    // Outward from the line sung, so the lines nearest it come first.
     NSInteger focus = MAX(_focus, 0);
     for (NSInteger step = 0; step < count * 2 && made < kLinesPerFrame; step++) {
         NSInteger index = focus + (step % 2 ? (step + 1) / 2 : -(step / 2));
@@ -541,7 +536,6 @@ static NSNumber *numberIn(id value) {
     [self holdBrowsing];
 }
 
-// The lines stay where the finger left them for kBrowseHold, then go back to the line sung.
 - (void)holdBrowsing {
     NSUInteger browse = ++_browse;
     __weak SGVLockLyrics *weakSelf = self;
@@ -556,10 +550,14 @@ static NSNumber *numberIn(id value) {
     if (!_browsing) return;
     _browsing = NO;
     _browse++;
-    [UIView animateWithDuration:0.7 delay:0 usingSpringWithDamping:0.86 initialSpringVelocity:0
-                        options:UIViewAnimationOptionBeginFromCurrentState animations:^{
-        self->_scroll.contentOffset = CGPointZero;
-    } completion:nil];
+    if (UIAccessibilityIsReduceMotionEnabled()) {
+        _scroll.contentOffset = CGPointZero;
+    } else {
+        [UIView animateWithDuration:0.7 delay:0 usingSpringWithDamping:0.86 initialSpringVelocity:0
+                            options:UIViewAnimationOptionBeginFromCurrentState animations:^{
+            self->_scroll.contentOffset = CGPointZero;
+        } completion:nil];
+    }
     [self placeLinesAnimated:YES];
     [self stir];
 }
@@ -588,16 +586,14 @@ static NSNumber *numberIn(id value) {
 - (void)dragEndedWithVelocity:(CGFloat)velocity {
     if (!_browsing) return;
     CGFloat target = [self clampedOffset:_scroll.contentOffset.y - velocity * 0.35 rubber:NO];
+    NSUInteger browse = _browse;
     [UIView animateWithDuration:0.6 delay:0 options:UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionBeginFromCurrentState
                      animations:^{ self->_scroll.contentOffset = CGPointMake(0, target); }
                      completion:^(BOOL finished) {
+        if (self->_browse != browse) return;   // caught by a finger again, whose own end holds the lines
         [self showLinesInSight];
         [self holdBrowsing];
     }];
-}
-
-- (void)tapped:(UITapGestureRecognizer *)tap {
-    [self tapAt:[tap locationInView:self]];
 }
 
 // A tap on a line seeks the song to its start, as the lyrics page's does: the clock is set there at once, and Spotify
@@ -607,7 +603,7 @@ static NSNumber *numberIn(id value) {
     for (NSNumber *key in _shown) {
         SGKaraokeLineView *view = _shown[key];
         if (!CGRectContainsPoint(CGRectInset(view.frame, -SGKaraokeMargin, -_gap / 2), point)) continue;
-        NSInteger position = view.line.start + _delay;
+        NSInteger position = MAX(0, view.line.start + _delay);   // a negative one is no clock at all
         _clockMs = position;
         _clockAt = CACurrentMediaTime();
         _held = NO;

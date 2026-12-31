@@ -82,11 +82,11 @@ static UIView *cardOf(UIView *snackbar) {
 
 // The content of a SwiftUI toast: the hosting view its text and action are drawn in.
 static BOOL isHostingView(UIView *view) {
-    return [NSStringFromClass(view.class) containsString:@"_UIHostingView"];
+    return SGClassNamed(view.class, @"_UIHostingView");
 }
 
 static BOOL isActionButton(UIView *view) {
-    return [NSStringFromClass(view.class) containsString:@"SPTSnackbarTextActionButton"];
+    return SGClassNamed(view.class, @"SPTSnackbarTextActionButton");
 }
 
 // The label and the action of the toast's content (SPTSnackbarWithActionView), found among its direct subviews.
@@ -95,16 +95,14 @@ static void contentParts(UIView *content, UIView **label, UIView **action) {
     *action = nil;
     for (UIView *sub in content.subviews) {
         if (isActionButton(sub)) *action = sub;
-        else if (!*label && [NSStringFromClass(sub.class) containsString:@"Label"]) *label = sub;
+        else if (!*label && SGClassNamed(sub.class, @"Label")) *label = sub;
     }
 }
 
 static UILabel *innerLabel(UIView *label) {
-    __block UILabel *found = nil;
-    SGForEachView(label, ^(UIView *view) {
-        if (!found && [view isKindOfClass:UILabel.class]) found = (UILabel *)view;
+    return (UILabel *)SGFirstView(label, ^BOOL(UIView *view) {
+        return [view isKindOfClass:UILabel.class];
     });
-    return found;
 }
 
 // Encore exposes the complete spoken title before its inner UILabel has been
@@ -237,8 +235,8 @@ void SGRSnackbarFollowNowPlayingBar(void) {
 static CGFloat hostedCardWidth(UIView *content, CGFloat maxWidth) {
     __block CGFloat left = CGFLOAT_MAX, right = 0;
     SGForEachView(content, ^(UIView *view) {
-        NSString *name = NSStringFromClass(view.class);
-        if (![name hasSuffix:@"CGDrawingView"] && ![name containsString:@"PlatformViewHost"]) return;
+        Class cls = view.class;
+        if (!SGClassEndsWith(cls, @"CGDrawingView") && !SGClassNamed(cls, @"PlatformViewHost")) return;
         CGRect frame = [view convertRect:view.bounds toView:content];
         if (frame.size.width < 1) return;
         left = MIN(left, CGRectGetMinX(frame));
@@ -258,7 +256,7 @@ static void dressSnackbar(UIView *snackbar) {
     // toast with an action holds an SPTSnackbarWithActionView, the one without a SPTSimpleSnackbarContentView.
     UIView *content = nil;
     for (UIView *sub in card.subviews) {
-        if ([NSStringFromClass(sub.class) containsString:@"SnackbarWithActionView"] || [NSStringFromClass(sub.class) containsString:@"SnackbarContentView"] || isHostingView(sub)) content = sub;
+        if (SGClassNamed(sub.class, @"SnackbarWithActionView") || SGClassNamed(sub.class, @"SnackbarContentView") || isHostingView(sub)) content = sub;
     }
     sg_snackbar = snackbar;
     CGFloat maxWidth = snackbar.bounds.size.width - kSideInset * 2;
@@ -322,25 +320,31 @@ static void dressAfterSettling(UIView *snackbar) {
 // toast is still up. A toast raised once the player is open (a song saved from it) is shown. The card's alpha, not the
 // toast's own, which Spotify animates.
 static __weak UIView *sg_leftBehind;
+// The toast raised in the open player. A swipe to close it that is let go reports the player opening again.
+static __weak UIView *sg_raisedInPlayer;
 
 static void playerMoves(void) {
     UIView *snackbar = sg_snackbar;
     UIView *card = snackbar.window ? cardOf(snackbar) : nil;
-    if (!card || !SGPlayerIsOpen() || card.alpha < 0.01) return;
+    if (!card || !SGPlayerIsOpen() || card.alpha < 0.01 || snackbar == sg_raisedInPlayer) return;
     sg_leftBehind = snackbar;
     [UIView animateWithDuration:0.15 animations:^{ card.alpha = 0; }];
 }
 
 static void playerSettled(void) {
+    if (SGPlayerIsOpen()) return;
+    sg_raisedInPlayer = nil;
     UIView *snackbar = sg_leftBehind;
-    if (!snackbar || SGPlayerIsOpen()) return;
+    if (!snackbar) return;
     sg_leftBehind = nil;
     UIView *card = cardOf(snackbar);
     [UIView animateWithDuration:0.2 animations:^{ card.alpha = 1; }];
 }
 
-// A toast Spotify shows again in the view it hid.
-static void shownAgain(UIView *snackbar) {
+// A toast on its way up, which can be one Spotify shows again in the view it hid.
+static void raised(UIView *snackbar) {
+    if (SGPlayerIsOpen()) sg_raisedInPlayer = snackbar;
+    else if (sg_raisedInPlayer == snackbar) sg_raisedInPlayer = nil;
     if (sg_leftBehind != snackbar) return;
     sg_leftBehind = nil;
     cardOf(snackbar).alpha = 1;
@@ -356,7 +360,7 @@ static void shownAgain(UIView *snackbar) {
     %orig;
     UIView *snackbar = (UIView *)self;
     if (!snackbar.window) return;
-    shownAgain(snackbar);
+    raised(snackbar);
     dressSnackbar(snackbar);
     dressAfterSettling(snackbar);
 }
@@ -390,7 +394,7 @@ static void shownAgain(UIView *snackbar) {
     %orig;
     UIView *snackbar = (UIView *)self;
     if (!snackbar.window) return;
-    shownAgain(snackbar);
+    raised(snackbar);
     dressSnackbar(snackbar);
     dressAfterSettling(snackbar);
 }

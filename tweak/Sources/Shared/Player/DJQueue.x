@@ -12,8 +12,8 @@
 // (ESPGetStateRequest.nextTracksCap), two at first; it is raised here so the state's future is the whole segment. The
 // subscription is made once, at launch, before any context is known. Scoping it by the
 // *current* state would permanently leave DJ with two tracks when playback starts later;
-// do not do so. Only a request carrying an explicit context can be scoped. Remaining
-// context-free subscriptions retain the larger cap outside DJ (see docs/pr227-getstate-cap-measurement.md). The core gives no more than one segment whatever the cap (9.1.90: with a
+// do not do so. No request names its context (9.1.90), so every one is raised, and the
+// subscriptions keep the larger cap outside DJ (see docs/pr227-getstate-cap-measurement.md). The core gives no more than one segment whatever the cap (9.1.90: with a
 // cap of 80 the DJ's future was its 4 tracks and 2 voices); the next segment is made when the core comes to the last
 // track of this one. The core asks for it itself: the app gives it no context page then (no play, updateContext or
 // updateContextPage, 9.1.90), so there is nothing here to ask it earlier with.
@@ -152,7 +152,7 @@ void SGDJQueueNextSetTapped(void) {
     }
     SGDJPickRequest(queuePlayer(), ^(NSError *error) {
         if (error && error.code != NSUserCancelledError) {
-            [SGAlbumQueueNotice showIn:sQueuePageView.window title:@"Couldn't change DJ set"
+            [SGAlbumQueueNotice showIn:sQueuePageView.window title:SGL(@"Couldn't change DJ set")
                                detail:error.localizedDescription symbol:@"exclamationmark.circle"];
         }
     });
@@ -165,7 +165,7 @@ CGFloat SGDJQueueActionLeadingEdge(UIView *page, UIView *edit) {
     __block CGFloat leading = CGRectGetMinX(editFrame);
     SGForEachView(page, ^(UIView *view) {
         if (view == edit || [view isDescendantOfView:edit] || [edit isDescendantOfView:view] ||
-            ![NSStringFromClass(view.class) isEqualToString:@"_TtCOOO17NowPlaying_ECMKit11QueueHeader2UI7Private10PillButton"]) return;
+            !SGClassIs(view.class, @"_TtCOOO17NowPlaying_ECMKit11QueueHeader2UI7Private10PillButton")) return;
         for (UIView *ancestor = view; ancestor && ancestor != page; ancestor = ancestor.superview) {
             if (ancestor.hidden || ancestor.alpha <= 0.01) return;
         }
@@ -183,7 +183,7 @@ static void renderNextDJSet(UIView *page, UIView *edit, BOOL visible) {
     BOOL requestMode = SGInt(SGKeyDJQueueSetMode, SGDJQueueSetModeSkip) == SGDJQueueSetModeRequest;
     BOOL enabled = !sPickingSegment && !sHandingOver && (!requestMode ||
         [queuePlayer() respondsToSelector:NSSelectorFromString(@"signal:parameters:options:loggingParams:")]);
-    NSString *title = sPickingSegment ? @"Changing…" : @"Next DJ Set";
+    NSString *title = sPickingSegment ? SGL(@"Changing…") : SGL(@"Next DJ Set");
     if (SGRedesignedUI()) SGRDJQueueDrawNextSet(page, edit, visible, enabled, requestMode, title);
     else SGDJNativeDrawNextSet(page, edit, visible, enabled, requestMode, title);
 }
@@ -195,11 +195,17 @@ static void drawNewSegmentButton(UIView *page) {
     static BOOL drawing;
     if (!page || drawing) return;
     drawing = YES;
+    // Outside the DJ's session, or with the button switched off, the page is not walked for Edit: a hidden
+    // button is drawn without it.
+    if (!(SGEnabled(SGKeyDJQueuePickButton) && sDJActive && isDJSession(SGPlayerState()))) {
+        hideNextDJSet(page);
+        drawing = NO;
+        return;
+    }
     UIView *edit = descendant(page, ^BOOL(UIView *view) {
         return [view.accessibilityIdentifier isEqualToString:@"queue-edit-button"];
     });
-    BOOL visible = SGEnabled(SGKeyDJQueuePickButton) && sDJActive && isDJSession(SGPlayerState()) && edit &&
-        ![objc_getAssociatedObject(page, &kNewSegmentEditPending) boolValue] && !queueInEdit(page);
+    BOOL visible = edit && ![objc_getAssociatedObject(page, &kNewSegmentEditPending) boolValue] && !queueInEdit(page);
     for (UIView *view = edit; view && view != page; view = view.superview) {
         if (view.hidden || view.alpha <= 0.01) { visible = NO; break; }
     }
@@ -237,7 +243,7 @@ void SGDJQueueFinishPick(BOOL changed) {
 static void placeReorderHandle(UITableViewCell *cell) {
     UIView *control = nil;
     for (UIView *view in cell.subviews) {
-        if ([NSStringFromClass(view.class) isEqualToString:@"UITableViewCellReorderControl"]) { control = view; break; }
+        if (SGClassIs(view.class, @"UITableViewCellReorderControl")) { control = view; break; }
     }
     if (!control || control.hidden || cell.bounds.size.width < 100 || control.frame.size.width <= 0) return;
     CGFloat width = cell.bounds.size.width, height = cell.bounds.size.height;
@@ -273,9 +279,24 @@ static void placeReorderHandle(UITableViewCell *cell) {
 static void alignHeaderPlay(UIView *page) {
     UIView *handle = sUIKitHandle;
     if (!page || !handle.window) return;
-    UIView *row = descendant(page, ^BOOL(UIView *view) { return [view.accessibilityIdentifier isEqualToString:@"TrackRowQueue.Header"]; });
-    UIView *play = row ? descendant(row.superview ?: row, ^BOOL(UIView *view) { return [view.accessibilityIdentifier isEqualToString:@"header-play-button"]; }) : nil;
-    if (!play.superview || play.window != handle.window) return;
+    static __weak UIView *sHeaderPage;
+    static __weak UIView *sHeaderRow;
+    static __weak UIView *sHeaderPlay;
+    static __weak UIView *sHeaderContent;
+    UIView *row = (sHeaderPage == page && sHeaderRow.window == page.window && [sHeaderRow isDescendantOfView:page])
+        ? sHeaderRow
+        : descendant(page, ^BOOL(UIView *view) { return [view.accessibilityIdentifier isEqualToString:@"TrackRowQueue.Header"]; });
+    UIView *playHost = row.superview ?: row;
+    UIView *play = (row && row == sHeaderRow && sHeaderPlay.window == page.window && [sHeaderPlay isDescendantOfView:playHost])
+        ? sHeaderPlay
+        : (row ? descendant(playHost, ^BOOL(UIView *view) { return [view.accessibilityIdentifier isEqualToString:@"header-play-button"]; }) : nil);
+    if (!play.superview || play.window != handle.window) {
+        sHeaderPage = page;
+        sHeaderRow = row;
+        sHeaderPlay = play;
+        sHeaderContent = nil;
+        return;
+    }
     CGFloat want = [handle.superview convertPoint:handle.center toView:play.superview].x;
     CGFloat dx = want - play.center.x;
     if (fabs(dx) > 60) return;
@@ -284,7 +305,13 @@ static void alignHeaderPlay(UIView *page) {
     }
     // Spotify lays the title out up to where the button was, so moved left the button sat over the text and the text
     // showed past it: the row's text fades out before the button.
-    UIView *content = descendant(row, ^BOOL(UIView *view) { return [view.accessibilityIdentifier isEqualToString:@"Track.Row.Content"]; });
+    UIView *content = (row == sHeaderRow && sHeaderContent.window == page.window && [sHeaderContent isDescendantOfView:row])
+        ? sHeaderContent
+        : descendant(row, ^BOOL(UIView *view) { return [view.accessibilityIdentifier isEqualToString:@"Track.Row.Content"]; });
+    sHeaderPage = page;
+    sHeaderRow = row;
+    sHeaderPlay = play;
+    sHeaderContent = content;
     if (!content || content.bounds.size.width <= 0) return;
     CGFloat cut = [play.superview convertRect:play.frame toView:content].origin.x - 8;
     CGFloat width = content.bounds.size.width, fade = 16;
@@ -304,10 +331,13 @@ static void alignHeaderPlay(UIView *page) {
         content.layer.mask = mask;
     }
     CGFloat end = MAX(0, cut) / width, start = MAX(0, cut - fade) / width;
+    NSArray<NSNumber *> *locations = @[@0, @(start), @(end), @1];
+    // Every queue layout and the header's 0.5 s timer come here: a fade already in place is not written again.
+    if (CGRectEqualToRect(mask.frame, content.bounds) && [mask.locations isEqualToArray:locations]) return;
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
     mask.frame = content.bounds;
-    mask.locations = @[@0, @(start), @(end), @1];
+    mask.locations = locations;
     [CATransaction commit];
 }
 
@@ -367,11 +397,6 @@ static void drawHeaderSoon(void) {
 // (it builds it from the core's own), so which of them were removed is told only by what was ticked. Spotify keeps the
 // ticks itself (the table has one row selected at a time), so they are followed here, tap by tap.
 static NSMutableOrderedSet<NSString *> *sPicked;
-
-// Edit Remove hides the selected DJ rows in our model. Spotify 9.1.90
-// does not display a native Undo snackbar for those synthetic rows, so do not
-// attach a global UIControl interception to unrelated Spotify snackbars.
-// Native queue items retain Spotify's normal Undo behavior unchanged.
 
 // Whether the queue page is in its Edit: the table is always editing (that is how it shows the reorder handles), so
 // it is told by Edit's close button, which shows only then.
@@ -442,6 +467,7 @@ static BOOL queueEditActionFrom(UIView *control, UIView *page, NSString *identif
         objc_setAssociatedObject(page, &kNewSegmentEditPending, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         hideNextDJSet(page);
     }
+    if (enteringEdit || leavingEdit) [sPicked removeAllObjects];   // the page starts each Edit with nothing ticked
     %orig;
     if (leavingEdit) {
         objc_setAssociatedObject(page, &kNewSegmentEditPending, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -585,14 +611,14 @@ static void swipeDJRow(SPTPlayerTrack *row, CGFloat x) {
         // Native setQueue may acknowledge the swipe without including any DJ rows;
         // its timestamp alone does not mean the DJ row was actually removed.
         if (x > 0 && sNativeQueueAt && [sNativeQueueAt timeIntervalSinceDate:at] >= 0) {
-            SGLog(@"queue page: the page acted on the swipe of %@ itself", row.trackTitle);
+            SGLog(@"queue page: the page acted on the swipe of %@ itself", SGTrackLogName(row));
             return;
         }
         if (x > 0) {
             SPTPlayerTrack *own = originalOf(row);
             id wrapper = sWrapper;
             if (!wrapper) wrapper = queueWrapper();
-            SGLog(@"queue page: swipe adds %@ [%@] to the queue, the DJ's row stays (wrapper %@)", row.trackTitle, own.UID, [wrapper class]);
+            SGLog(@"queue page: swipe adds %@ [%@] to the queue, the DJ's row stays (wrapper %@)", SGTrackLogName(row), own.UID, [wrapper class]);
             id result = [wrapper respondsToSelector:NSSelectorFromString(@"queueTrack:")] ? ((id (*)(id, SEL, id))objc_msgSend)(wrapper, NSSelectorFromString(@"queueTrack:"), own) : nil;
             SGLog(@"queue page: the swipe's queue answered %@", result);
         } else {
@@ -611,7 +637,7 @@ static void swipeDJRow(SPTPlayerTrack *row, CGFloat x) {
         // A DJ row: its copy is not the core's track. The core queues the player's own, as one more track among the
         // hand-queued ones before the DJ's. The DJ's row of it is hidden by the addToQueue that follows.
         SPTPlayerTrack *own = originalOf(track);
-        SGLog(@"queue page: queue track %@ given to the core as its own %@ [%@], the DJ's row stays", track.trackTitle, SGURIString(own.URI), own.UID);
+        SGLog(@"queue page: queue track %@ given to the core as its own %@ [%@], the DJ's row stays", SGTrackLogName(track), SGURIString(own.URI), own.UID);
         return %orig(own, options, params);
     }
     return %orig;
@@ -652,7 +678,7 @@ static void swipeDJRow(SPTPlayerTrack *row, CGFloat x) {
         // song. Next would otherwise play spent context originals (audibly)
         // before reaching that song's closing DJ voice. Cross them muted.
         SPTPlayerTrack *outro = repeatedCurrentOutro(SGPlayerState());
-        if (outro) {
+        if (outro && canMuteDJLocally()) {
             SGLog(@"queue: next pressed with spent context songs before the outro; crossing them muted");
             skipRepeatedCurrentIntoOutro(outro);
             return @YES;
@@ -700,7 +726,7 @@ static void swipeDJRow(SPTPlayerTrack *row, CGFloat x) {
 
     NSString *was = state.track.UID;
     NSUInteger arrivalSerial = sDJTrackArrivalSerial;
-    SGLog(@"queue: previous in the DJ history: %@ [%@]", target.trackTitle, target.UID);
+    SGLog(@"queue: previous in the DJ history: %@ [%@]", SGTrackLogName(target), target.UID);
     id result = %orig(options, target, params);
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kJumpSeconds * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         // The targeted Previous may have succeeded and the user may have
@@ -711,12 +737,12 @@ static void swipeDJRow(SPTPlayerTrack *row, CGFloat x) {
             return;
         }
         if (![SGPlayerState().track.UID isEqualToString:was]) {
-            SGLog(@"queue: the core went back to %@", SGPlayerState().track.trackTitle);
+            SGLog(@"queue: the core went back to %@", SGTrackLogName(SGPlayerState().track));
             return;
         }
         sJumpRefused = YES;
 
-        SGLog(@"queue: the core did not go back to %@, the plain step back instead", target.trackTitle);
+        SGLog(@"queue: the core did not go back to %@, the plain step back instead", SGTrackLogName(target));
         [(id<SPTPlayer>)queuePlayer() skipToPreviousTrackWithOptions:options];
     });
     return result;
@@ -922,7 +948,7 @@ static BOOL canMoveRow(id self, SEL _cmd, UITableView *table, NSIndexPath *path)
 
 %ctor {
     if (!SGEnabled(SGKeyDJQueue)) return;
-    %init;
+    %init(_TtC14Queue_ViewImpl20QueuedTracksObserver = SGFindClass(@"_TtC14Queue_ViewImpl20QueuedTracksObserver"));   // not in 9.2
     {
         Class source = NSClassFromString(@"_TtC14Queue_ViewImpl38QueueTableViewDataSourceImplementation");
         if (source) class_replaceMethod(source, @selector(tableView:canMoveRowAtIndexPath:), (IMP)canMoveRow, "c@:@@");

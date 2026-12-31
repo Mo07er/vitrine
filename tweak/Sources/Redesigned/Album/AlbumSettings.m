@@ -1,30 +1,31 @@
-// The redesign's Albums page: Apple Music's animated covers on album pages, whether their downloads run in Low
-// Data Mode, and what the redesign takes off the page.
 #import "Core/SGCore.h"
 #import "Settings/SGModPage.h"
 #import "Shared/AnimatedArtwork/AnimatedArtwork.h"
+#import "Redesigned/Kit/SGRMiniatures.h"
+#import "Redesigned/Kit/SGRRestingCovers.h"
 #import "Album.h"
 
 UIViewController *SGRAlbumSettingsPage(void) {
     return [[SGModPage alloc] initWithTitle:@"Albums" intro:SGRestartNote sections:@[
         SGNotedSection(@"Apple Music", @[
             SGSwitchRow(@"Animated covers", @"At the top of an album that has one, about 5 MB each", SGRKeyAlbumMotion),
-            SGOptionRow(@"Download in Low Data Mode", nil, SGKeyMotionLowData),
-        ], @"Only the album's name is sent to Apple Music. A cover stays still in Low Power Mode."),
+            SGAppliesAtOnce(SGOptionRow(@"Animated covers on Home and Search", @"One at a time when you stop scrolling or typing, only on Wi-Fi", SGRKeyRestingCovers)),
+            SGRWithLooks(SGSwitchRow(@"Album notes", @"What Apple Music writes about an album, above its tracks, and its genre", SGRKeyAlbumNotes), SGRMiniatureNoNote, SGRMiniatureNote),
+            SGAppliesAtOnce(SGOptionRow(@"Download in Low Data Mode", @"Also for the player and the lock screen", SGKeyMotionLowData)),
+        ], @"Only the names of albums and artists are sent to Apple Music. With animated covers on Home and Search, that includes albums that are only on screen and the top result of a search. "
+                          @"A cover stays still in Low Power Mode."),
         SGSection(@"Tracks", @[
-            SGSwitchRow(@"Track numbers", @"The number of each track, before its title", SGRKeyAlbumTrackNumbers),
+            SGRWithLooks(SGSwitchRow(@"Track numbers", @"The number of each track, before its title", SGRKeyAlbumTrackNumbers), SGRMiniatureTracks, SGRMiniatureTrackNumbers),
+            SGRWithLooks(SGAppliesAtOnce(SGOptionRow(@"Play counts", @"How often each track was played on Spotify, under its title", SGRKeyAlbumPlayCounts)), SGRMiniatureTracks, SGRMiniaturePlayCounts),
+            SGFormerly(SGHiddenAtFirstRow(@"Artist under every track", @"Even when it is the album's own", SGRKeyAlbumHideTrackArtists), @"Repeated track artists"),
         ]),
-        SGSection(@"Hide on an album's page", @[
-            SGSwitchRow(@"Repeated track artists", @"The artist under a track when it is the album's own", SGRKeyAlbumHideTrackArtists),
-        ]),
-        SGNotedSection(@"Hide under an album's tracks", @[
-            SGSwitchRow(@"More by the artist", nil, SGRKeyAlbumHideMoreBy),
-            SGSwitchRow(@"Related music videos", nil, SGRKeyAlbumHideVideos),
-            SGSwitchRow(@"Concerts", nil, SGRKeyAlbumHideConcerts),
-            SGSwitchRow(@"Merch", nil, SGRKeyAlbumHideMerch),
-            SGSwitchRow(@"You might also like", nil, SGRKeyAlbumHideYouMightLike),
-            SGSwitchRow(@"Everything else", @"Any other section Spotify sends", SGRKeyAlbumHideOther),
-        ], @"Sections are told apart by their English names. With Spotify in another language, Everything else "
-           @"covers them all."),
+        SGNotedSection(@"Under an album's tracks", @[
+            SGHiddenAtFirstRow(@"More by the artist", nil, SGRKeyAlbumHideMoreBy),
+            SGHiddenAtFirstRow(@"Related music videos", nil, SGRKeyAlbumHideVideos),
+            SGHiddenAtFirstRow(@"Concerts", nil, SGRKeyAlbumHideConcerts),
+            SGHiddenAtFirstRow(@"Merch", nil, SGRKeyAlbumHideMerch),
+            SGHiddenAtFirstRow(@"You might also like", nil, SGRKeyAlbumHideYouMightLike),
+            SGHiddenAtFirstRow(@"Everything else", @"Any other section Spotify sends", SGRKeyAlbumHideOther),
+        ], @"Vitrine recognizes sections by their English names. With Spotify in another language, Everything else controls them all."),
     ] footer:nil];
 }

@@ -40,16 +40,20 @@ static BOOL isPremiumBar(UIView *bar) {
 }
 
 
-static BOOL isLikedSongs(UIViewController *headerVC) {
+NSString *SGRPlaylistFormatListType(UIViewController *headerVC) {
     SEL controllerSel = NSSelectorFromString(@"headerController"), modelSel = NSSelectorFromString(@"defaultHeaderViewModel"),
         typeSel = NSSelectorFromString(@"formatListType");
-    if (![headerVC respondsToSelector:controllerSel]) return NO;
+    if (![headerVC respondsToSelector:controllerSel]) return nil;
     id controller = ((id (*)(id, SEL))objc_msgSend)(headerVC, controllerSel);
-    if (![controller respondsToSelector:modelSel]) return NO;
+    if (![controller respondsToSelector:modelSel]) return nil;
     id model = ((id (*)(id, SEL))objc_msgSend)(controller, modelSel);
-    if (![model respondsToSelector:typeSel]) return NO;
+    if (![model respondsToSelector:typeSel]) return nil;
     id type = ((id (*)(id, SEL))objc_msgSend)(model, typeSel);
-    return [type isKindOfClass:NSString.class] && [type isEqualToString:@"liked-songs"];
+    return [type isKindOfClass:NSString.class] ? type : nil;
+}
+
+BOOL SGRPlaylistIsLikedSongs(UIViewController *headerVC) {
+    return [SGRPlaylistFormatListType(headerVC) isEqualToString:@"liked-songs"];
 }
 
 // A GradientView of a page the redesign dresses -- playlist (Liked Songs apart), album, artist, profile, Live Events gallery -- that is not
@@ -59,7 +63,7 @@ static BOOL isPageScrim(UIView *view) {
         if ([v isKindOfClass:UICollectionViewCell.class] || [v isKindOfClass:UITableViewCell.class]) return NO;
     }
     UIViewController *headerVC = SGRPlaylistHeaderOf(view);
-    if (headerVC) return !isLikedSongs(headerVC);
+    if (headerVC) return !SGRPlaylistIsLikedSongs(headerVC);
     // A dressed profile's wash (the HeaderView's GradientView, still #000 at 57% over the header) and the bar's scrim go
     // the same way, and so do the two of a Live Events gallery page (Pages/LiveEvents.x).
     return isDressedPage(view) || SGRGalleryPageOf(view) != nil;
@@ -69,7 +73,7 @@ static BOOL isPageScrim(UIView *view) {
 // in a button of its own, deeper down).
 static UIView *titleIn(UIView *bar, UILabel **text) {
     for (UIView *sub in bar.subviews) {
-        if (![NSStringFromClass(sub.class) hasSuffix:@"EncoreLabel"]) continue;
+        if (!SGClassEndsWith(sub.class, @"EncoreLabel")) continue;
         for (UIView *inner in sub.subviews) {
             if ([inner isKindOfClass:UILabel.class] && ((UILabel *)inner).text.length) {
                 if (text) *text = (UILabel *)inner;
@@ -87,10 +91,9 @@ static BOOL isDressedPage(UIView *bar) {
     return SGRPinnedBackIn(page) != nil;
 }
 
-// Whether this bar is one the redesign dresses: a playlist's (Liked Songs apart), a dressed album's or artist's.
 static BOOL handles(UIView *bar) {
     UIViewController *headerVC = SGRPlaylistHeaderOf(bar);
-    return isPremiumBar(bar) || (headerVC ? !isLikedSongs(headerVC) : isDressedPage(bar));
+    return isPremiumBar(bar) || (headerVC ? !SGRPlaylistIsLikedSongs(headerVC) : isDressedPage(bar));
 }
 
 static void apply(UIView *bar) {
@@ -107,7 +110,7 @@ static void apply(UIView *bar) {
 
 
     for (UIView *sub in bar.subviews) {
-        if ([NSStringFromClass(sub.class) containsString:@"GradientView"]) maskAway(sub);
+        if (SGClassNamed(sub.class, @"GradientView")) maskAway(sub);
     }
     if (SGIsVisibleColor(bar.layer.backgroundColor)) bar.backgroundColor = UIColor.clearColor;
 
@@ -167,7 +170,7 @@ static void apply(UIView *bar) {
 // Spotify draws its colour back in from the scroll, with no layout pass of the bar's own.
 - (void)didAddSubview:(UIView *)subview {
     %orig;
-    if ([NSStringFromClass(subview.class) containsString:@"GradientView"]) apply((UIView *)self);
+    if (SGClassNamed(subview.class, @"GradientView")) apply((UIView *)self);
 }
 %end
 
