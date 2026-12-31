@@ -49,7 +49,7 @@
 @class SGRArtworkField, SGRGlyphButton, SGRGlyphView, SGRShadowPlate;
 
 // What is behind the player, chosen on the Player page (PlayerSettings.m).
-// SGRKeyPlayerMotion is the switch the choice replaced: until a choice is stored, it picks Still or Colors.
+// SGRKeyPlayerMotion is the switch the choice replaced. Until a choice is stored, this build shows the Visualizer.
 #define SGRKeyPlayerBackground @"spotifyglass.redesign.player.background"
 #define SGRKeyPlayerMotion @"spotifyglass.redesign.player.movingBackground"
 typedef NS_ENUM(NSInteger, SGRPlayerBackgroundKind) {
